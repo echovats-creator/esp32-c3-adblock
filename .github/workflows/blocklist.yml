@@ -1,0 +1,70 @@
+name: blocklist
+
+# Builds the blocklist every day, checks it against the most popular sites (tools/fp_guard.py) and
+# publishes it at a stable URL. The device downloads it by itself (dashboard -> remote auto-update):
+#   https://github.com/<owner>/<repo>/releases/download/blocklist/blocklist.bin
+# Nothing is published when a source is unreachable, the file looks wrong, or the new list
+# suddenly blocks many popular sites: the device then keeps the list it has.
+on:
+  schedule:
+    - cron: "17 19 * * *"   # every day 19:17 UTC = 03:17 Taiwan time
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build (fails if any source is unreachable)
+        run: python3 tools/build_blocklist.py blocklist.bin 2>&1 | tee build.log
+      - name: Sanity checks
+        run: |
+          size=$(stat -c%s blocklist.bin)
+          echo "size=$size bytes"
+          test $((size % 5)) -eq 0                  # whole 40-bit entries
+          test "$size" -gt 250000                   # >50k entries, catches a silently shrunk list
+          test "$size" -lt 1270000                  # leaves room on the 2.44 MB filesystem to keep the live list while updating
+      - name: False-positive guard (vs the published list, on the Tranco top 100k sites)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sSL --retry 3 -o tranco.zip https://tranco-list.eu/top-1m.csv.zip
+          unzip -o -q tranco.zip
+          if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null; then
+            python3 tools/fp_guard.py blocklist.bin top-1m.csv previous.bin | tee guard.log
+          else
+            python3 tools/fp_guard.py blocklist.bin top-1m.csv | tee guard.log
+          fi
+      - name: Publish to the 'blocklist' release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          entries=$(( $(stat -c%s blocklist.bin) / 5 ))
+          notes="Auto-built $(date -u +%F): ${entries} entries.
+
+          Device remote auto-update URL:
+          https://github.com/${{ github.repository }}/releases/download/blocklist/blocklist.bin"
+          if gh release view blocklist >/dev/null 2>&1; then
+            gh release edit blocklist --notes "$notes"
+          else
+            gh release create blocklist --title "Daily blocklist" --notes "$notes" --latest=false
+          fi
+          gh release upload blocklist blocklist.bin build.log guard.log --clobber
+      - name: Keep the schedule alive
+        # GitHub pauses scheduled workflows of a public repository after 60 days without commits.
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            mkdir -p data
+            printf 'last scheduled build %s: %s entries\n' "$(date -u +%F)" "$(( $(stat -c%s blocklist.bin) / 5 ))" > data/last-build.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/last-build.txt
+            git commit -m "Weekly blocklist build marker" && git push || true
+          fi

@@ -1,0 +1,35 @@
+# Curated Taiwan ad / tracker names missing from StevenBlack + Hagezi Pro (checked 2026-12-02).
+# Every entry is also listed by at least one of Hagezi Pro++, AdGuard DNS filter or FutaGuard
+# LowTechFilter (Taiwan), was still resolving, and is not a site people open directly.
+# One name per line; a name also blocks its subdomains.
+#
+# Deliberately NOT here (false-positive risk): 0rz.tw / tiny.tw (URL shorteners),
+# ad.nthu.edu.tw / ad.ntust.edu.tw (university Active Directory hosts), p.udn.com.tw
+# (redirects to udn.com, used in shared links), carousel.dcard.tw (purpose unclear),
+# fc.yahoo.com (Yahoo sign-in cookie), TW165 anti-fraud list (blocks robinhood.com, jd.com...).
+
+# OneAD video ads (onead.onevision.com.tw is already in Hagezi Pro)
+onead.com.tw
+onevision.com.tw
+# BridgeWell DSP / AdGeek / LIKR / Amnet / 1px ad networks
+bridgewell.com
+adgeek.com.tw
+likr.com.tw
+a.amnet.tw
+pixads.1px.tw
+asia-analytics.com.tw
+# streaming ads: LINE TV, LiTV
+itad.linetv.tw
+adsv.svc.litv.tv
+# LINE tracking (UTS app events, LINE Tag conversion pixel)
+uts-front.line-apps.com
+tr.line.me
+# site trackers / ad slots: TVBS server-side tagging, Ruten, Dcard analytics, 104, kocpc
+tagging.tvbs.com.tw
+ts.ruten.com.tw
+bilanx.dcard.tw
+adsmart.104.com.tw
+elads.kocpc.com.tw
+# Shopee telemetry beacons (shopping keeps working)
+live-apm.shopee.tw
+monitor-report.affiliate.shopee.tw

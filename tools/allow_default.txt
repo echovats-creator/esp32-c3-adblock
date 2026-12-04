@@ -1,0 +1,25 @@
+! Link redirectors removed from the build (AdGuard allow syntax: @@||name^).
+! StevenBlack blocks these whole domains; Hagezi deliberately does not. They never show ads,
+! but blocking them makes links in e-mails fail: password resets, order / shipping notices,
+! newsletters. (Trade-off: the senders also learn that the mail was opened.)
+!
+! Only exact names are removed. To unblock something that sits UNDER a blocked parent
+! (e.g. ad.doubleclick.net under doubleclick.net), use the dashboard allowlist instead.
+
+! Amazon SES click tracking (r.<region>.awstrack.me) - very common in transactional mail
+@@||awstrack.me^
+! HubSpot, Constant Contact, Klaviyo, MailerLite e-mail links
+@@||hubspotlinks.com^
+@@||rs6.net^
+@@||klclick.com^
+@@||klclick1.com^
+@@||mlsend.com^
+
+! Exceptions to the Hagezi DoH / HTTPDNS list (checked 2026-12-03): payments, a VPN app, and
+! entries that are ordinary websites rather than DNS endpoints.
+@@||paydns.weixin.qq.com^
+@@||paydns.wechatpay.cn^
+@@||api.cloudflareclient.com^
+@@||iij.jp^
+@@||moph.go.th^
+@@||eth.link^

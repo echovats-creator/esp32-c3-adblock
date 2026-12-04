@@ -1,0 +1,12 @@
+# Popunder / ad-network hosts found on niche adult and piracy streaming sites that StevenBlack +
+# Hagezi Pro let through (crawl of 153 sites, 2026-12-03). Each one was checked in the page
+# source to be ad machinery, not a link people click on purpose:
+liguhayrhe.com           # popunderSpot.config.force_url = the click-to-play popunder (Hagezi Pro++)
+dirtywatcher.com         # ad collector: collectorUrl, adFormat "banner"/"masterspot" (Hagezi Pro++)
+as.fontheader.com        # onclick="exoMobilePop()" mobile popunder cam links (Hagezi Pro++)
+track.pornapi.online     # tracking script (Hagezi Ultimate)
+fluxion-lab88.com        # native-ad creative/click server (?creative=nat_355x200&spot=)
+octoclick.com            # OctoClick push / popunder ad network (production API)
+bc-servers.me            # OctoClick staging servers (rt./sjs.bc-servers.me) referenced by its loader
+1b6ndp7ztlo77b0.icu      # random-name ad loader disguised as /bootstrap.js
+data.stbuttons.click     # share-button fingerprinting beacon

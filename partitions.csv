@@ -1,0 +1,11 @@
+# Single-app layout for 4MB flash: ONE app slot + a large LittleFS for the blocklist.
+# Trade-off (chosen 2026-11-30): no firmware OTA (web /update and ArduinoOTA cannot work
+# without a second app slot) -> firmware is flashed over USB. In exchange the blocklist
+# partition grows from 1.31 MB to 2.44 MB (~500k domains @ 5 bytes).
+# App slot 1.5 MB: firmware is ~1.28 MB, leaving ~200 KB headroom.
+# nvs keeps its old offset, so saved WiFi credentials survive the switch.
+# The previous dual-OTA table is in partitions_dual_ota.csv.
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x9000,   0x5000
+factory,    app,  factory, 0x10000,  0x180000
+spiffs,     data, spiffs,  0x190000, 0x270000
