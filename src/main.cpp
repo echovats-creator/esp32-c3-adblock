@@ -199,7 +199,12 @@ uint32_t bannedIP[MAX_BAN]; int numBanned = 0;
 
 // remote blocklist auto-update
 String updateUrl = "";              // URL of a prebuilt blocklist.bin (e.g. GitHub release asset)
-uint32_t updateIntervalH = 24;      // hours between auto-fetches
+uint32_t updateIntervalH = 24;      // hours between auto-fetches (used when no daily time is set / no clock yet)
+int16_t  updateAtMin = 5 * 60 + 17;  // daily fetch at this local time (minutes after midnight), -1 = interval mode.
+                                     // 05:17: the GitHub workflow publishes at 03:17 Taiwan time, 2 h earlier.
+static const char* LOCAL_TZ = "CST-8";   // Taiwan, UTC+8, no DST (POSIX TZ string)
+static int16_t parseHHMM(String v);      // defined with the auto-update code
+static String  fmtHHMM(int16_t v);
 uint32_t lastCheckMs = 0;
 String updateStatus = "尚未執行";
 static const char* TXT = "text/plain; charset=utf-8";   // replies the dashboard shows to the user (zh-Hant)
@@ -1402,6 +1407,13 @@ static void handleStats() {
   o.raw(",\"dnsSource\":"); o.str(upstreamSource);
   o.raw(",\"upurl\":"); o.str(updateUrl.c_str());
   o.fmt(",\"upiv\":%lu", (unsigned long)updateIntervalH);
+  o.raw(",\"upat\":"); o.str(fmtHHMM(updateAtMin).c_str());
+  {
+    struct tm t;
+    char tb[20] = "";
+    if (getLocalTime(&t, 0) && t.tm_year > 120) strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M", &t);
+    o.raw(",\"time\":"); o.str(tb);
+  }
   o.raw(",\"upstat\":"); o.str(updateStatus.c_str());
   o.fmt(",\"blocking\":%s,\"resumeIn\":%lu,\"defcreds\":%s,\"ota\":%s", blockingOn ? "true" : "false",
         (unsigned long)resumeIn, defcreds ? "true" : "false", ota ? "true" : "false");
@@ -1518,7 +1530,8 @@ static void handleBackup() {
   b += upstreamMode == UP_ROUTER ? "router" : upstreamMode == UP_CUSTOM ? "custom" : "builtin";
   b += "\nip="; if (upstreamMode == UP_CUSTOM) b += upstreamSaved.toString();
   b += "\n[update]\nurl="; b += updateUrl;
-  b += "\nhours="; b += String(updateIntervalH); b += '\n';
+  b += "\nhours="; b += String(updateIntervalH);
+  b += "\nat="; b += fmtHHMM(updateAtMin); b += '\n';
   web.sendHeader("Content-Disposition", "attachment; filename=c3adblock-backup.txt");
   web.send(200, TXT, b);
 }
@@ -1532,6 +1545,7 @@ static void handleRestore() {
   }
   bool hasCustom = false, hasAllow = false, hasBanned = false, hasUp = false, hasUpd = false;
   String sec, mode, ip, url; long hours = -1;
+  bool atSeen = false; int16_t atMin = -1;
   int pos = 0;
   const int L = body.length();
   while (pos < L) {
@@ -1564,6 +1578,7 @@ static void handleRestore() {
       if (l.startsWith("mode=")) mode = l.substring(5); else if (l.startsWith("ip=")) ip = l.substring(3);
     } else if (sec == "[update]") {
       if (l.startsWith("url=")) url = l.substring(4); else if (l.startsWith("hours=")) hours = l.substring(6).toInt();
+      else if (l.startsWith("at=")) { atSeen = true; atMin = parseHHMM(l.substring(3)); }
     }
   }
   if (hasCustom) saveCustom();
@@ -1582,6 +1597,7 @@ static void handleRestore() {
   if (hasUpd) {
     url.replace("\r", ""); updateUrl = url;
     if (hours >= 1) updateIntervalH = hours > (long)MAX_UPDATE_INTERVAL_H ? MAX_UPDATE_INTERVAL_H : (uint32_t)hours;
+    if (atSeen) updateAtMin = atMin;
     saveUpdateCfg();
   }
   upstreamApply();                       // also flushes the answer cache
@@ -1725,17 +1741,31 @@ static void handleUpload() {
 }
 
 // ---------- remote blocklist auto-update ----------
+// "HH:MM" -> minutes after midnight; "" or invalid -> -1
+static int16_t parseHHMM(String v) {
+  v.trim();
+  const int c = v.indexOf(':');
+  if (c < 1) return -1;
+  const long h = v.substring(0, c).toInt(), m = v.substring(c + 1).toInt();
+  return (h >= 0 && h < 24 && m >= 0 && m < 60) ? (int16_t)(h * 60 + m) : -1;
+}
+static String fmtHHMM(int16_t v) {
+  if (v < 0) return "";
+  char b[6]; snprintf(b, sizeof(b), "%02d:%02d", v / 60, v % 60); return b;
+}
 static void loadUpdateCfg() {
   File f = LittleFS.open("/update.cfg", "r"); if (!f) return;
   updateUrl = f.readStringUntil('\n'); updateUrl.trim();
   String iv = f.readStringUntil('\n'); iv.trim(); if (iv.length()) updateIntervalH = iv.toInt();
+  String at = f.readStringUntil('\n'); at.trim();
+  if (at.startsWith("at=")) updateAtMin = parseHHMM(at.substring(3));   // older files have no line: keep 05:17
   f.close();
   if (updateIntervalH < 1) updateIntervalH = 1;
   if (updateIntervalH > MAX_UPDATE_INTERVAL_H) updateIntervalH = MAX_UPDATE_INTERVAL_H;
 }
 static void saveUpdateCfg() {
   File f = LittleFS.open("/update.cfg", "w"); if (!f) return;
-  f.println(updateUrl); f.println(updateIntervalH); f.close();
+  f.println(updateUrl); f.println(updateIntervalH); f.print("at="); f.println(fmtHHMM(updateAtMin)); f.close();
 }
 static bool fetchBlocklist(String url) {
   url.trim(); if (!url.length()) { updateStatus = "尚未設定網址"; return false; }
@@ -2092,6 +2122,9 @@ void setup() {
   captureDhcpDns();                             // save router DHCP DNS before overriding system DNS
   upstreamApply();                              // DHCP is up now (matters for "router" mode)
   Serial.printf("upstream DNS: %s (%s)\n", upstreamDns.toString().c_str(), upstreamSource);
+#if !defined(ESP8266)
+  configTzTime(LOCAL_TZ, "time.cloudflare.com", "pool.ntp.org", "time.google.com");   // for the daily fetch time
+#endif
   if (MDNS.begin("c3adblock")) { MDNS.addService("http", "tcp", 80); Serial.println("dashboard: http://c3adblock.local"); }
 
   otaEnabled = hasOtaSlot();
@@ -2153,6 +2186,7 @@ void setup() {
       String u = web.arg("u"); u.replace("\r", ""); u.replace("\n", ""); u.trim();
       updateUrl = u;
     }
+    if (web.hasArg("at")) updateAtMin = parseHHMM(web.arg("at"));   // "" = interval mode
     if (web.hasArg("h")) {               // 1 h .. 30 days (h * 3600000 must fit a uint32)
       const long h = web.arg("h").toInt();
       updateIntervalH = h < 1 ? 1 : (h > (long)MAX_UPDATE_INTERVAL_H ? MAX_UPDATE_INTERVAL_H : (uint32_t)h);
@@ -2282,10 +2316,23 @@ void loop() {
   bool busy = handleUpstream();
   busy |= handleDns();
   watchHealth();
-  if (updateUrl.length()) {               // periodic remote blocklist auto-update
-    uint32_t now = millis();
-    if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
-    else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl); }
+  if (updateUrl.length()) {               // remote blocklist auto-update
+    const uint32_t now = millis();
+    struct tm t;
+    static uint32_t lastClockCheck = 0;
+    static bool clockOk = false;
+    if (now - lastClockCheck >= 1000) { lastClockCheck = now; clockOk = getLocalTime(&t, 0) && t.tm_year > 120; }
+    if (updateAtMin >= 0 && clockOk && getLocalTime(&t, 0)) {
+      // Daily at a fixed local time. Booting after today's slot does not fetch at once: the list
+      // on flash survives reboots, and the next slot comes tomorrow.
+      static int lastDay = -1;
+      const int mins = t.tm_hour * 60 + t.tm_min;
+      if (lastDay == -1) lastDay = mins >= updateAtMin ? t.tm_yday : -2;
+      if (t.tm_yday != lastDay && mins >= updateAtMin) { lastDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl); }
+    } else {                               // no daily time, or no clock yet: every updateIntervalH hours
+      if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
+      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl); }
+    }
   }
   if (!busy) delay(1);   // sleep only when idle: full speed under load, cool when quiet
 }

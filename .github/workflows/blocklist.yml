@@ -30,16 +30,20 @@ jobs:
           test $((size % 5)) -eq 0                  # whole 40-bit entries
           test "$size" -gt 250000                   # >50k entries, catches a silently shrunk list
           test "$size" -lt 1270000                  # leaves room on the 2.44 MB filesystem to keep the live list while updating
-      - name: False-positive guard (vs the published list, on the Tranco top 100k sites)
+      - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -sSL --retry 3 -o tranco.zip https://tranco-list.eu/top-1m.csv.zip
           unzip -o -q tranco.zip
+          # Chrome UX Report, Taiwan: the sites Chrome users in Taiwan open most (monthly)
+          tw=$(gh api repos/zakird/crux-top-lists/contents/data/country/tw --jq '[.[].name] | sort | last')
+          curl -sSL --retry 3 -o crux-tw.csv.gz "https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/country/tw/$tw"
+          echo "Taiwan list: $tw"
           if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null; then
-            python3 tools/fp_guard.py blocklist.bin top-1m.csv previous.bin | tee guard.log
+            python3 tools/fp_guard.py blocklist.bin top-1m.csv previous.bin --crux crux-tw.csv.gz | tee guard.log
           else
-            python3 tools/fp_guard.py blocklist.bin top-1m.csv | tee guard.log
+            python3 tools/fp_guard.py blocklist.bin top-1m.csv --crux crux-tw.csv.gz | tee guard.log
           fi
       - name: Publish to the 'blocklist' release
         env:

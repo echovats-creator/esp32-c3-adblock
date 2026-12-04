@@ -54,7 +54,7 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <form id=upf style=margin-bottom:6px><input type=file id=blf accept=.bin><button>上傳封鎖清單</button> <span id=upmsg style=color:#8b949e></span></form>
 <div style="color:#8b949e;font-size:12px;margin-bottom:18px">先用 <code>tools/build_blocklist.py</code> 產生 <code>blocklist.bin</code>，再從這裡上傳，不需要接 USB</div>
 <h2>封鎖清單 &mdash; 遠端自動更新</h2>
-<div style=margin-bottom:6px><input id=uurl placeholder="https://host/blocklist.bin" size=40> 每 <input id=uiv size=2 value=24> 小時
+<div style=margin-bottom:6px><input id=uurl placeholder="https://host/blocklist.bin" size=40> 每天 <input id=uat type=time value="05:17"> 下載（清空時間則改成每 <input id=uiv size=2 value=24> 小時）
 <button onclick=saveUpd()>儲存</button> <button onclick=fetchNow()>立即下載</button></div>
 <div style="color:#8b949e;font-size:12px;margin-bottom:18px">裝置會定期下載預先產生好的 <code>blocklist.bin</code>（例如 GitHub release 的檔案）。上次結果：<span id=ustat>&mdash;</span></div>
 <div id=fwsec style=display:none>
@@ -98,7 +98,7 @@ sys.innerHTML=[['累計封鎖',fmt(s.blocked),'b'],['累計放行',fmt(s.allowed
 ['快取命中率',hitPct+'% ('+(s.cacheUsed||0)+'/'+(s.cacheSlots||0)+')','a'],['裝置數',s.clients.length,''],['WiFi 訊號',s.rssi+' dBm',''],['溫度',s.temp+' °C',''],
 ['可用記憶體',Math.round(s.heap/1024)+' KB',''],['運行時間',esc(s.uptime),'']]
 .map(c=>`<div class=card><div class="v ${c[2]}">${c[1]}</div><div class=l>${c[0]}</div></div>`).join('');
-diag.textContent='上次啟動：'+(s.reset||'—')+' · 最大連續記憶體：'+Math.round((s.maxBlock||0)/1024)+' KB · 轉發佇列：'+(s.pending||0)+'（逾時 '+fmt(s.upTimeouts)+'／丟棄 '+fmt(s.upDropped)+'） · 接收佇列滿 '+fmt(s.rxOverflow)+' · 送出失敗 '+fmt(s.txFail)+' · 過期快取先用 '+fmt(s.cacheStale)+' · 限流未回應 '+fmt(s.upLimited);
+diag.textContent='上次啟動：'+(s.reset||'—')+' · 最大連續記憶體：'+Math.round((s.maxBlock||0)/1024)+' KB · 轉發佇列：'+(s.pending||0)+'（逾時 '+fmt(s.upTimeouts)+'／丟棄 '+fmt(s.upDropped)+'） · 接收佇列滿 '+fmt(s.rxOverflow)+' · 送出失敗 '+fmt(s.txFail)+' · 過期快取先用 '+fmt(s.cacheStale)+' · 限流未回應 '+fmt(s.upLimited)+' · 裝置時間 '+(s.time||'未校時');
 ct.tBodies[0].innerHTML=s.clients.sort((a,b)=>(b.blocked+b.allowed)-(a.blocked+a.allowed)).map(c=>
 `<tr><td>${c.ip}${c.banned?' <span class=tag style=color:#f85149>已封鎖</span>':''}</td><td>${c.mac}</td>
 <td class=b>${fmt(c.blocked)}</td><td class=a>${fmt(c.allowed)}</td><td${c.limited?' style=color:#f0883e':''}>${c.limited?fmt(c.limited):'—'}</td>
@@ -107,6 +107,7 @@ cl.tBodies[0].innerHTML=s.custom.map(d=>`<tr><td>${esc(d)}</td><td style=text-al
 al.tBodies[0].innerHTML=(s.allow||[]).map(d=>`<tr><td class=a>${esc(d)}</td><td style=text-align:right><button class=unalw data-d="${esc(d)}">移除</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
 if(document.activeElement!=uurl)uurl.value=s.upurl||'';
 if(document.activeElement!=uiv)uiv.value=s.upiv||24;
+if(document.activeElement!=uat)uat.value=s.upat||'';
 if(document.activeElement!=dnsip)dnsip.value=s.dns||'';
 dnsmsg.textContent=DNS_SRC[s.dnsSource]||s.dnsSource||'';
 ustat.textContent=s.upstat||'—';
@@ -116,7 +117,7 @@ ct.addEventListener('click',e=>{if(e.target.classList.contains('ban'))fetch('/ba
 cl.addEventListener('click',e=>{if(e.target.classList.contains('rmbtn'))fetch('/unblock?d='+encodeURIComponent(e.target.dataset.d),{headers:CSRF_HDRS}).then(load)});
 function addAllow(){let d=alw.value.trim();if(d){fetch('/allow?d='+encodeURIComponent(d),{headers:CSRF_HDRS}).then(r=>{if(r.ok)alw.value='';return chk(r)})}}
 al.addEventListener('click',e=>{if(e.target.classList.contains('unalw'))fetch('/unallow?d='+encodeURIComponent(e.target.dataset.d),{headers:CSRF_HDRS}).then(load)});
-function saveUpd(){fetch('/setupdate?u='+encodeURIComponent(uurl.value.trim())+'&h='+(parseInt(uiv.value)||24),{headers:CSRF_HDRS}).then(load)}
+function saveUpd(){fetch('/setupdate?u='+encodeURIComponent(uurl.value.trim())+'&h='+(parseInt(uiv.value)||24)+'&at='+encodeURIComponent(uat.value),{headers:CSRF_HDRS}).then(load)}
 function fetchNow(){ustat.textContent='下載中...';fetch('/fetchnow',{headers:CSRF_HDRS}).then(r=>r.text()).then(t=>{ustat.textContent=t;load()})}
 function forgetWifi(){fetch('/forgetwifi',{headers:CSRF_HDRS}).then(r=>r.text()).then(t=>alert(t))}
 function saveDns(){let v=dnsip.value.trim();if(!v)return;fetch('/setdns?ip='+encodeURIComponent(v),{headers:CSRF_HDRS}).then(chk)}
