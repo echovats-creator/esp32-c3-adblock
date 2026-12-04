@@ -1377,7 +1377,18 @@ static String htmlEscape(const String& s) {
 
 #include "page.h"   // dashboard HTML (PROGMEM) — see issue #6
 
+// Under memory pressure (a query flood) answer dashboard requests with a tiny 503 instead of the
+// 12 KB page / big JSON: a stalled large reply holds TCP buffers the radio needs to receive the ACK
+// (deadlock, seen 2026-12-04). Requests must still be served, not skipped: unaccepted connections
+// pin their own memory, and skipping them kept the heap low forever after a flood.
+static bool busyReply() {
+  if (ESP.getFreeHeap() >= 24576) return false;
+  web.sendHeader("Retry-After", "5");
+  web.send(503, "text/plain", "busy");
+  return true;
+}
 static void handleStats() {
+  if (busyReply()) return;
   const uint32_t now = millis();
   const uint32_t up = (uint32_t)(uptimeMs() / 1000);   // 64-bit source: correct past 49.7 days
   const int t10 = (int)lroundf(temperatureRead() * 10.0f);
@@ -1464,6 +1475,7 @@ static void handleBan() {
 // Recent queries, newest first: {"now":uptime_s,"max":slots,"log":[[t,"ip","name",qtype,"V"],...]}.
 // Behind the login: it is the household's browsing history.
 static void handleLog() {
+  if (busyReply()) return;
   if (!requireAuth()) return;
   static JsonOut o;
   web.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -1485,6 +1497,7 @@ static void handleLog() {
 }
 // {"since":uptime_s,"allow":[["name",count],...],"block":[...]}, most frequent first. Behind the login.
 static void handleTop() {
+  if (busyReply()) return;
   if (!requireAuth()) return;
   static JsonOut o;
   web.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -1518,6 +1531,7 @@ static void handleTop() {
 // Plain-text file with [custom] [allow] [banned] [upstream] [update] sections. Flashing the
 // filesystem image (uploadfs) wipes all of these, so the dashboard offers a download first.
 static void handleBackup() {
+  if (busyReply()) return;
   if (!requireAuth()) return;
   String b; b.reserve(400 + (numCustom + numAllow) * 28);
   b += "# C3 AdBlock settings backup\n[custom]\n";
@@ -2140,7 +2154,7 @@ void setup() {
 #else
   { const char* hdrs[] = { CSRF_HEADER }; web.collectHeaders(hdrs, 1); }
 #endif  // needed for requireAuth()'s CSRF check
-  web.on("/", []() { web.send_P(200, "text/html; charset=utf-8", PAGE); });
+  web.on("/", []() { if (busyReply()) return; web.send_P(200, "text/html; charset=utf-8", PAGE); });
   web.on("/stats.json", handleStats);
   web.on("/ban", handleBan);
   web.on("/log.json", handleLog);
@@ -2309,10 +2323,7 @@ void loop() {
   feedWdt();
   if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; cacheFlush(); }   // replies cached while paused skipped the CNAME check
   if (otaEnabled) ArduinoOTA.handle();
-  // Under memory pressure (a query flood) skip the dashboard: a stalled HTTP reply holds TCP
-  // buffers until the browser ACKs it, the radio then has no 1.6 KB block left to receive that
-  // ACK, and both sides deadlock (seen 2026-12-04: no packet in or out for 3 minutes).
-  if (ESP.getFreeHeap() >= 20480) web.handleClient();
+  web.handleClient();                    // heavy replies back off under memory pressure: busyReply()
   bool busy = handleUpstream();
   busy |= handleDns();
   watchHealth();
