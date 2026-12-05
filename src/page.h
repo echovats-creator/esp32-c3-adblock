@@ -55,7 +55,7 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <form id=upf style=margin-bottom:6px><input type=file id=blf accept=.bin><button>上傳封鎖清單</button> <span id=upmsg style=color:#8b949e></span></form>
 <div style="color:#8b949e;font-size:12px;margin-bottom:18px">先用 <code>tools/build_blocklist.py</code> 產生 <code>blocklist.bin</code>，再從這裡上傳，不需要接 USB</div>
 <h2>封鎖清單 &mdash; 遠端自動更新</h2>
-<div style=margin-bottom:6px><input id=uurl placeholder="https://host/blocklist.bin" size=40> 每天 <input id=uat type=time value="05:17"> 下載（清空時間則改成每 <input id=uiv size=2 value=24> 小時）
+<div style=margin-bottom:6px><input id=uurl placeholder="https://host/blocklist.bin" size=40> 每天 <input id=uat type=time value="05:17"> 下載（清空時間則改成每 <input id=uiv size=2 value=24> 小時檢查，清單有變才下載）
 <button onclick=saveUpd()>儲存</button> <button onclick=fetchNow()>立即下載</button></div>
 <div style="color:#8b949e;font-size:12px;margin-bottom:18px">裝置會定期下載預先產生好的 <code>blocklist.bin</code>（例如 GitHub release 的檔案）。上次結果：<span id=ustat>&mdash;</span></div>
 <div id=fwsec style=display:none>
@@ -112,7 +112,7 @@ if(document.activeElement!=uat)uat.value=s.upat||'';
 if(document.activeElement!=dnsip)dnsip.value=s.dns||'';
 dnsmsg.textContent=DNS_SRC[s.dnsSource]||s.dnsSource||'';
 const fd=t=>{if(!t)return '未知';let d=new Date(t*1000);return (d.getMonth()+1)+'/'+d.getDate()+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
-ustat.textContent=(s.upstat||'—')+' · 清單內容最後變動 '+fd(s.listChanged)+' · 最後成功下載 '+fd(s.listChecked);
+ustat.textContent=(s.upstat||'—')+' · 清單內容最後變動 '+fd(s.listChanged)+' · 最後檢查 '+fd(s.listChecked);
 let staleD=(s.now&&s.listChanged)?Math.floor((s.now-s.listChanged)/86400):-1,failed=s.upurl&&/^(已拒絕|下載失敗|無法)/.test(s.upstat||'');
 if(s.upurl&&(staleD>=2||failed)){listwarn.style.display='block';listwarn.innerHTML='⚠️ '+(staleD>=2?'<b>封鎖清單已經 '+staleD+' 天沒有新內容。</b>雲端（GitHub）可能沒有產生新清單，請到 GitHub 專案的 Actions 頁面查看。':'')+(failed?' 最近一次下載：'+esc(s.upstat):'')}
 else listwarn.style.display='none';

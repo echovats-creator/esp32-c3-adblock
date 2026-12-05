@@ -1815,8 +1815,39 @@ static void saveUpdateCfg() {
   File f = LittleFS.open("/update.cfg", "w"); if (!f) return;
   f.println(updateUrl); f.println(updateIntervalH); f.print("at="); f.println(fmtHHMM(updateAtMin)); f.close();
 }
-static bool fetchBlocklist(String url) {
+// Cheap scheduled check: the cloud build publishes blocklist.ver (FNV-1a of blocklist.bin as 8 hex
+// digits, the hash validBlocklistFile() computes) next to the list. Same as the live list = skip
+// the 1.2 MB download and the flash rewrite. Any doubt (no .ver, HTTP error) = download as before.
+static bool remoteListUnchanged(const String& url) {
+  if (!listHash || !url.endsWith(".bin")) return false;
+  const String ver = url.substring(0, url.length() - 4) + ".ver";
+  WiFiClientSecure cs; cs.setInsecure();
+#if !defined(ESP8266)
+  cs.setHandshakeTimeout(15);
+#endif
+  WiFiClient cl;
+  HTTPClient http; http.setTimeout(10000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!(ver.startsWith("https") ? http.begin(cs, ver) : http.begin(cl, ver))) return false;
+  feedWdt();
+  const int code = http.GET();
+  feedWdt();
+  const int len = http.getSize();
+  String body = (code == HTTP_CODE_OK && len > 0 && len < 64) ? http.getString() : String();
+  http.end();
+  body.trim();
+  if (body.length() != 8) return false;
+  return (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash;
+}
+
+static bool fetchBlocklist(String url, bool skipIfSame = false) {
   url.trim(); if (!url.length()) { updateStatus = "尚未設定網址"; return false; }
+  if (skipIfSame && remoteListUnchanged(url)) {
+    listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
+    updateStatus = "已是最新：" + String(numHashes) + " 個網域";
+    Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
+    return true;
+  }
   Serial.printf("[remote] GET %s\n", url.c_str());
   WiFiClientSecure cs;
 #if defined(ESP8266)
@@ -2375,10 +2406,10 @@ void loop() {
       // on flash survives reboots, and the next slot comes tomorrow.
       const int mins = t.tm_hour * 60 + t.tm_min;
       if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
-      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl); }
+      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl, true); }
     } else {                               // no daily time, or no clock yet: every updateIntervalH hours
       if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
-      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl); }
+      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl, true); }
     }
   }
   if (!busy) delay(1);   // sleep only when idle: full speed under load, cool when quiet

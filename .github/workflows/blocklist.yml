@@ -1,18 +1,22 @@
 name: blocklist
 
-# Builds the blocklist every day, checks it against the most popular sites (tools/fp_guard.py) and
+# Builds the blocklist every hour, checks it against the most popular sites (tools/fp_guard.py) and
 # publishes it at a stable URL. The device downloads it by itself (dashboard -> remote auto-update):
 #   https://github.com/<owner>/<repo>/releases/download/blocklist/blocklist.bin
 # Nothing is published when a source is unreachable, the file looks wrong, or the new list
 # suddenly blocks many popular sites: the device then keeps the list it has.
+# A build identical to the published list publishes nothing. blocklist.ver (FNV-1a of
+# blocklist.bin, the hash the firmware computes) lets the device skip unchanged downloads.
 on:
   schedule:
-    # GitHub may delay or drop a scheduled run (it skipped the first one, 2026-12-05), so there
-    # are two; both finish well before the device fetches at 05:17. A second build the same day
-    # is harmless: the false-positive guard compares it with whatever is published.
-    - cron: "17 19 * * *"   # 19:17 UTC = 03:17 Taiwan time
-    - cron: "37 20 * * *"   # 20:37 UTC = 04:37 Taiwan time (backup)
+    # Hourly. GitHub may delay a scheduled run (~5 min in a test) or drop one (2026-12-05);
+    # the next hour simply catches up. Minute 23 avoids the top-of-hour rush.
+    - cron: "23 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: blocklist
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -34,22 +38,53 @@ jobs:
           test $((size % 5)) -eq 0                  # whole 40-bit entries
           test "$size" -gt 250000                   # >50k entries, catches a silently shrunk list
           test "$size" -lt 1270000                  # leaves room on the 2.44 MB filesystem to keep the live list while updating
-      - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
+      - name: Compare with the published list
+        id: diff
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -sSL --retry 3 -o tranco.zip https://tranco-list.eu/top-1m.csv.zip
+          python3 -c "
+          h = 2166136261
+          for b in open('blocklist.bin', 'rb').read(): h = ((h ^ b) * 16777619) & 0xffffffff
+          print('%08x' % h)" > blocklist.ver
+          echo "hash $(cat blocklist.ver)"
+          assets=$(gh release view blocklist --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null              && cmp -s blocklist.bin previous.bin && grep -qx blocklist.ver <<< "$assets"; then
+            echo "Same as the published list: nothing to publish."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - name: Cache the popular-site lists for the day
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            tranco.zip
+            crux-tw.csv.gz
+          key: popular-${{ steps.diff.outputs.day }}
+      - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # downloaded once a day (cached), not 24 times
+          [ -s tranco.zip ] || curl -sSL --retry 3 -o tranco.zip https://tranco-list.eu/top-1m.csv.zip
           unzip -o -q tranco.zip
-          # Chrome UX Report, Taiwan: the sites Chrome users in Taiwan open most (monthly)
-          tw=$(gh api repos/zakird/crux-top-lists/contents/data/country/tw --jq '[.[].name] | sort | last')
-          curl -sSL --retry 3 -o crux-tw.csv.gz "https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/country/tw/$tw"
-          echo "Taiwan list: $tw"
-          if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null; then
+          if [ ! -s crux-tw.csv.gz ]; then
+            # Chrome UX Report, Taiwan: the sites Chrome users in Taiwan open most (monthly)
+            tw=$(gh api repos/zakird/crux-top-lists/contents/data/country/tw --jq '[.[].name] | sort | last')
+            curl -sSL --retry 3 -o crux-tw.csv.gz "https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/country/tw/$tw"
+            echo "Taiwan list: $tw"
+          fi
+          if [ -s previous.bin ]; then
             python3 tools/fp_guard.py blocklist.bin top-1m.csv previous.bin --crux crux-tw.csv.gz | tee guard.log
           else
             python3 tools/fp_guard.py blocklist.bin top-1m.csv --crux crux-tw.csv.gz | tee guard.log
           fi
       - name: Publish to the 'blocklist' release
+        if: steps.diff.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -63,12 +98,16 @@ jobs:
           else
             gh release create blocklist --title "Daily blocklist" --notes "$notes" --latest=false
           fi
+          # the list first: a device that sees the new .ver before the new .bin would just download
+          # the old list again and check once more next hour
           gh release upload blocklist blocklist.bin build.log guard.log --clobber
+          gh release upload blocklist blocklist.ver --clobber
       - name: Keep the schedule alive
         # GitHub pauses scheduled workflows of a public repository after 60 days without commits.
         if: github.event_name == 'schedule'
         run: |
-          if [ "$(date -u +%u)" = "1" ]; then
+          # once on Mondays (the first hourly run that finds no marker for today)
+          if [ "$(date -u +%u)" = "1" ] && ! grep -qs "$(date -u +%F)" data/last-build.txt; then
             mkdir -p data
             printf 'last scheduled build %s: %s entries\n' "$(date -u +%F)" "$(( $(stat -c%s blocklist.bin) / 5 ))" > data/last-build.txt
             git config user.name "github-actions[bot]"
