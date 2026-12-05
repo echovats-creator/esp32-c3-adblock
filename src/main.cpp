@@ -1930,7 +1930,16 @@ static void scheduledFetch(const String& url) {
     verState = 0; fetchBlocklist(url, true);   // no memory for a task: check inline as before
   }
 }
+// A scheduled download that fails (e.g. it ran while the cloud was replacing the release asset,
+// which briefly 404s) is retried once 5 minutes later instead of waiting for the next slot.
+static uint32_t fetchRetryAt = 0;
 static void pollScheduledFetch() {         // loop: act on a finished background check
+  if (fetchRetryAt && (int32_t)(millis() - fetchRetryAt) >= 0 && verState == 0) {
+    fetchRetryAt = 0;
+    Serial.println("[remote] retrying the failed scheduled download");
+    if (!fetchBlocklist(updateUrl)) Serial.println("[remote] retry failed; next scheduled check");
+    return;
+  }
   const uint8_t st = verState;
   if (st == 2) {
     verState = 0;
@@ -1939,7 +1948,10 @@ static void pollScheduledFetch() {         // loop: act on a finished background
     Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
   } else if (st == 3) {
     verState = 0;
-    fetchBlocklist(updateUrl);             // changed (or .ver unreadable): full download
+    if (!fetchBlocklist(updateUrl)) {      // changed (or .ver unreadable): full download
+      fetchRetryAt = millis() + 300000UL;
+      if (!fetchRetryAt) fetchRetryAt = 1; // 0 means no retry pending
+    }
   }
 }
 
