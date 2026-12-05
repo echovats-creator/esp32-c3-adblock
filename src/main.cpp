@@ -1819,7 +1819,7 @@ static void saveUpdateCfg() {
 // Cheap scheduled check: the cloud build publishes blocklist.ver (FNV-1a of blocklist.bin as 8 hex
 // digits, the hash validBlocklistFile() computes) next to the list. Same as the live list = skip
 // the 1.2 MB download and the flash rewrite. Any doubt (no .ver, HTTP error) = download as before.
-static bool remoteListUnchanged(const String& url) {
+static bool remoteListUnchanged(const String& url, bool inTask = false) {
   if (!listHash || !url.endsWith(".bin")) return false;
   const String ver = url.substring(0, url.length() - 4) + ".ver";
   WiFiClientSecure cs; cs.setInsecure();
@@ -1830,9 +1830,9 @@ static bool remoteListUnchanged(const String& url) {
   HTTPClient http; http.setTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!(ver.startsWith("https") ? http.begin(cs, ver) : http.begin(cl, ver))) return false;
-  feedWdt();
+  if (!inTask) feedWdt();                // the watchdog watches the loop task only
   const int code = http.GET();
-  feedWdt();
+  if (!inTask) feedWdt();
   const int len = http.getSize();
   String body = (code == HTTP_CODE_OK && len > 0 && len < 64) ? http.getString() : String();
   http.end();
@@ -1840,6 +1840,17 @@ static bool remoteListUnchanged(const String& url) {
   if (body.length() != 8) return false;
   return (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash;
 }
+
+// Scheduled checks run the .ver request in its own FreeRTOS task: its two TLS handshakes
+// (github.com, then the CDN redirect) block ~2 s, which on the loop task stalled every DNS answer
+// (measured 2026-12-05). The loop polls verState and downloads only when the list changed.
+static volatile uint8_t verState = 0;      // 0 idle, 1 checking, 2 unchanged, 3 changed/unknown
+static String verUrl;
+static void verTask(void*) {
+  verState = remoteListUnchanged(verUrl, true) ? 2 : 3;
+  vTaskDelete(nullptr);
+}
+static void scheduledFetch(const String& url);
 
 static bool fetchBlocklist(String url, bool skipIfSame = false) {
   url.trim(); if (!url.length()) { updateStatus = "尚未設定網址"; return false; }
@@ -1909,6 +1920,27 @@ static bool fetchBlocklist(String url, bool skipIfSame = false) {
                     : ("已拒絕：" + why + (swapKeptLive ? "（保留目前清單）" : ""));
   Serial.printf("[remote] %s\n", updateStatus.c_str());
   return ok;
+}
+
+static void scheduledFetch(const String& url) {
+  if (verState != 0) return;               // a check is still running
+  verUrl = url; verUrl.trim();
+  verState = 1;
+  if (xTaskCreate(verTask, "listver", 8192, nullptr, 1, nullptr) != pdPASS) {
+    verState = 0; fetchBlocklist(url, true);   // no memory for a task: check inline as before
+  }
+}
+static void pollScheduledFetch() {         // loop: act on a finished background check
+  const uint8_t st = verState;
+  if (st == 2) {
+    verState = 0;
+    listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
+    updateStatus = "已是最新：" + String(numHashes) + " 個網域";
+    Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
+  } else if (st == 3) {
+    verState = 0;
+    fetchBlocklist(updateUrl);             // changed (or .ver unreadable): full download
+  }
 }
 
 // ---------- firmware OTA (browser upload of firmware.bin -> reboot) ----------
@@ -2396,6 +2428,7 @@ void loop() {
   bool busy = handleUpstream();
   busy |= handleDns();
   watchHealth();
+  pollScheduledFetch();
   if (updateUrl.length()) {               // remote blocklist auto-update
     const uint32_t now = millis();
     struct tm t;
@@ -2407,17 +2440,17 @@ void loop() {
       // on flash survives reboots, and the next slot comes tomorrow.
       const int mins = t.tm_hour * 60 + t.tm_min;
       if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
-      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl, true); }
+      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; scheduledFetch(updateUrl); }
     } else if (clockOk && getLocalTime(&t, 0)) {
       // Every updateIntervalH hours at hh:30 (the cloud builds on the hour; GitHub runs late a
       // few minutes). Booting after this period's slot waits for the next one.
       static long lastSlot = -1;
       const long slot = (long)(time(nullptr) / 3600) / (long)updateIntervalH;
       if (lastSlot == -1) lastSlot = t.tm_min >= FETCH_AT_MINUTE ? slot : -2;
-      if (slot != lastSlot && t.tm_min >= FETCH_AT_MINUTE) { lastSlot = slot; lastCheckMs = now; fetchBlocklist(updateUrl, true); }
+      if (slot != lastSlot && t.tm_min >= FETCH_AT_MINUTE) { lastSlot = slot; lastCheckMs = now; scheduledFetch(updateUrl); }
     } else {                               // no clock yet: every updateIntervalH hours since boot
       if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
-      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl, true); }
+      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; scheduledFetch(updateUrl); }
     }
   }
   if (!busy) delay(1);   // sleep only when idle: full speed under load, cool when quiet
