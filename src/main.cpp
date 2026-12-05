@@ -125,7 +125,6 @@ static const uint32_t STALE_SERVE_TTL_S = 30;
 #define LOW_HEAP_FLOOD_BYTES 6144     // "really exhausted" floor (see watchHealth)
 #endif
 #endif
-static const int FETCH_AT_MINUTE = 30;   // interval mode: check at hh:30, after the on-the-hour cloud build
 static const uint32_t MAX_UPDATE_INTERVAL_H = 720;   // 30 days; keeps h * 3600000 inside uint32
 static const long     MAX_PAUSE_S           = 86400; // 1 day
 
@@ -1819,8 +1818,11 @@ static void saveUpdateCfg() {
 // Cheap scheduled check: the cloud build publishes blocklist.ver (FNV-1a of blocklist.bin as 8 hex
 // digits, the hash validBlocklistFile() computes) next to the list. Same as the live list = skip
 // the 1.2 MB download and the flash rewrite. Any doubt (no .ver, HTTP error) = download as before.
-static bool remoteListUnchanged(const String& url, bool inTask = false) {
-  if (!listHash || !url.endsWith(".bin")) return false;
+enum : uint8_t { VER_IDLE = 0, VER_BUSY, VER_SAME, VER_CHANGED, VER_ERROR, VER_NONE };
+// VER_SAME / VER_CHANGED: read a valid .ver. VER_ERROR: network, TLS or memory trouble (try again
+// at the next check; never a reason for a 1.2 MB download). VER_NONE: this URL has no .ver.
+static uint8_t remoteListCheck(const String& url, bool inTask = false) {
+  if (!url.endsWith(".bin")) return VER_NONE;
   const String ver = url.substring(0, url.length() - 4) + ".ver";
   WiFiClientSecure cs; cs.setInsecure();
 #if !defined(ESP8266)
@@ -1829,32 +1831,33 @@ static bool remoteListUnchanged(const String& url, bool inTask = false) {
   WiFiClient cl;
   HTTPClient http; http.setTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (!(ver.startsWith("https") ? http.begin(cs, ver) : http.begin(cl, ver))) return false;
+  if (!(ver.startsWith("https") ? http.begin(cs, ver) : http.begin(cl, ver))) return VER_ERROR;
   if (!inTask) feedWdt();                // the watchdog watches the loop task only
   const int code = http.GET();
   if (!inTask) feedWdt();
   const int len = http.getSize();
   String body = (code == HTTP_CODE_OK && len > 0 && len < 64) ? http.getString() : String();
   http.end();
+  if (code == HTTP_CODE_NOT_FOUND) return VER_NONE;
   body.trim();
-  if (body.length() != 8) return false;
-  return (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash;
+  if (body.length() != 8) return VER_ERROR;
+  return listHash && (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash ? VER_SAME : VER_CHANGED;
 }
 
 // Scheduled checks run the .ver request in its own FreeRTOS task: its two TLS handshakes
 // (github.com, then the CDN redirect) block ~2 s, which on the loop task stalled every DNS answer
 // (measured 2026-12-05). The loop polls verState and downloads only when the list changed.
-static volatile uint8_t verState = 0;      // 0 idle, 1 checking, 2 unchanged, 3 changed/unknown
+static volatile uint8_t verState = VER_IDLE;
 static String verUrl;
 static void verTask(void*) {
-  verState = remoteListUnchanged(verUrl, true) ? 2 : 3;
+  verState = remoteListCheck(verUrl, true);
   vTaskDelete(nullptr);
 }
 static void scheduledFetch(const String& url);
 
 static bool fetchBlocklist(String url, bool skipIfSame = false) {
   url.trim(); if (!url.length()) { updateStatus = "尚未設定網址"; return false; }
-  if (skipIfSame && remoteListUnchanged(url)) {
+  if (skipIfSame && remoteListCheck(url) == VER_SAME) {
     listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
     updateStatus = "已是最新：" + String(numHashes) + " 個網域";
     Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
@@ -1922,32 +1925,45 @@ static bool fetchBlocklist(String url, bool skipIfSame = false) {
   return ok;
 }
 
+static uint32_t lastFullFetchMs = 0;       // last full download attempt (URLs without a .ver)
 static void scheduledFetch(const String& url) {
-  if (verState != 0) return;               // a check is still running
-  verUrl = url; verUrl.trim();
-  verState = 1;
-  if (xTaskCreate(verTask, "listver", 8192, nullptr, 1, nullptr) != pdPASS) {
-    verState = 0; fetchBlocklist(url, true);   // no memory for a task: check inline as before
+  if (verState != VER_IDLE) return;        // a check is still running
+  // ~45 KB for TLS + 12 KB task stack, all returned when the task ends. Short of that (a
+  // flood is going on) skip this check; the next one comes soon.
+  if (ESP.getFreeHeap() < 60000 || ESP.getMaxAllocHeap() < 32000) {
+    Serial.printf("[remote] check skipped, heap %u / block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    return;
   }
+  verUrl = url; verUrl.trim();
+  verState = VER_BUSY;
+  if (xTaskCreate(verTask, "listver", 12288, nullptr, 1, nullptr) != pdPASS) verState = VER_IDLE;
 }
 // A scheduled download that fails (e.g. it ran while the cloud was replacing the release asset,
 // which briefly 404s) is retried once 5 minutes later instead of waiting for the next slot.
 static uint32_t fetchRetryAt = 0;
 static void pollScheduledFetch() {         // loop: act on a finished background check
-  if (fetchRetryAt && (int32_t)(millis() - fetchRetryAt) >= 0 && verState == 0) {
+  if (fetchRetryAt && (int32_t)(millis() - fetchRetryAt) >= 0 && verState == VER_IDLE) {
     fetchRetryAt = 0;
     Serial.println("[remote] retrying the failed scheduled download");
     if (!fetchBlocklist(updateUrl)) Serial.println("[remote] retry failed; next scheduled check");
     return;
   }
   const uint8_t st = verState;
-  if (st == 2) {
-    verState = 0;
+  if (st == VER_BUSY || st == VER_IDLE) return;
+  verState = VER_IDLE;
+  if (st == VER_ERROR) { Serial.println("[remote] .ver check failed; next check"); return; }
+  if (st == VER_NONE) {                    // no .ver at this URL: full download, at most every N hours
+    const uint32_t now = millis();
+    if (updateAtMin < 0 && lastFullFetchMs && now - lastFullFetchMs < updateIntervalH * 3600000UL) return;
+    lastFullFetchMs = now; fetchBlocklist(updateUrl);
+    return;
+  }
+  if (st == VER_SAME) {
     listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
     updateStatus = "已是最新：" + String(numHashes) + " 個網域";
     Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
-  } else if (st == 3) {
-    verState = 0;
+  } else {                                 // VER_CHANGED
+    lastFullFetchMs = millis();
     if (!fetchBlocklist(updateUrl)) {      // changed (or .ver unreadable): full download
       fetchRetryAt = millis() + 300000UL;
       if (!fetchRetryAt) fetchRetryAt = 1; // 0 means no retry pending
@@ -2454,12 +2470,15 @@ void loop() {
       if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
       if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; scheduledFetch(updateUrl); }
     } else if (clockOk && getLocalTime(&t, 0)) {
-      // Every updateIntervalH hours at hh:30 (the cloud builds on the hour; GitHub runs late a
-      // few minutes). Booting after this period's slot waits for the next one.
+      // "Every 1 hour" checks the 9-byte .ver every 15 minutes (at :05 :20 :35 :50): GitHub may
+      // run the on-the-hour build late, and whenever it publishes, the device has it within
+      // 15 minutes. Longer intervals check every N hours at hh:30. A full download happens
+      // only when the list changed.
       static long lastSlot = -1;
-      const long slot = (long)(time(nullptr) / 3600) / (long)updateIntervalH;
-      if (lastSlot == -1) lastSlot = t.tm_min >= FETCH_AT_MINUTE ? slot : -2;
-      if (slot != lastSlot && t.tm_min >= FETCH_AT_MINUTE) { lastSlot = slot; lastCheckMs = now; scheduledFetch(updateUrl); }
+      const long periodS = updateIntervalH == 1 ? 900 : (long)updateIntervalH * 3600;
+      const long slot = (long)((time(nullptr) - (updateIntervalH == 1 ? 300 : 1800)) / periodS);
+      if (lastSlot == -1) lastSlot = slot;   // booting: wait for the next slot
+      if (slot != lastSlot) { lastSlot = slot; lastCheckMs = now; scheduledFetch(updateUrl); }
     } else {                               // no clock yet: every updateIntervalH hours since boot
       if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
       else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; scheduledFetch(updateUrl); }
