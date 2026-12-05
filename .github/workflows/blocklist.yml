@@ -16,7 +16,8 @@ on:
     # publishes nothing. The device checks the published .ver every 15 minutes.
     # Since mid-November 2026 GitHub's scheduler barely creates schedule events for many repos
     # (community reports, no fix yet): here only 1 of ~17 slots fired on 2026-12-05. Kept as is so
-    # it works again by itself once GitHub fixes it; a manual run (workflow_dispatch) always works.
+    # it works again by itself once GitHub fixes it; a manual run (workflow_dispatch) always works,
+    # so since 2026-12-06 a Google Apps Script timer dispatches it every 30 minutes (tools/gas_dispatch.gs).
     - cron: "7,37 * * * *"
   workflow_dispatch:
 
@@ -30,6 +31,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # A run takes 25-60 s. Without a limit a hung run would hold the concurrency group for 6 hours.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -136,7 +139,9 @@ jobs:
           gh release upload blocklist blocklist.ver --clobber
       - name: Keep the schedule alive
         # GitHub pauses scheduled workflows of a public repository after 60 days without commits.
-        if: github.event_name == 'schedule'
+        # Also on workflow_dispatch: since 2026-12 a Google Apps Script timer dispatches this every
+        # 30 minutes (tools/gas_dispatch.gs) because the schedule barely fires.
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           # once on Mondays (the first hourly run that finds no marker for today)
           if [ "$(date -u +%u)" = "1" ] && ! grep -qs "$(date -u +%F)" data/last-build.txt; then
