@@ -200,6 +200,7 @@ uint32_t bannedIP[MAX_BAN]; int numBanned = 0;
 // remote blocklist auto-update
 String updateUrl = "";              // URL of a prebuilt blocklist.bin (e.g. GitHub release asset)
 uint32_t updateIntervalH = 24;      // hours between auto-fetches (used when no daily time is set / no clock yet)
+static int fetchDay = -1;            // day-of-year of the last daily fetch; -1 = decide on the next check
 int16_t  updateAtMin = 5 * 60 + 17;  // daily fetch at this local time (minutes after midnight), -1 = interval mode.
                                      // 05:17: the GitHub workflow publishes at 03:17 Taiwan time, 2 h earlier.
 static const char* LOCAL_TZ = "CST-8";   // Taiwan, UTC+8, no DST (POSIX TZ string)
@@ -207,7 +208,15 @@ static int16_t parseHHMM(String v);      // defined with the auto-update code
 static String  fmtHHMM(int16_t v);
 uint32_t lastCheckMs = 0;
 String updateStatus = "尚未執行";
-static const char* TXT = "text/plain; charset=utf-8";   // replies the dashboard shows to the user (zh-Hant)
+static const char* TXT = "text/plain; charset=utf-8";
+// List freshness. The upstream lists change every day, so a download that is byte-identical to
+// the list in use means the cloud build did not run (GitHub skipped the schedule on 2026-12-05
+// and nothing noticed). Kept in /listinfo.cfg; the dashboard warns after 2 days without change.
+static uint32_t listHash = 0;            // 32-bit FNV-1a of the live list's bytes
+static time_t   listChangedAt = 0;       // a download / upload last brought different content
+static time_t   listCheckedAt = 0;       // last successful download / upload
+static uint32_t validatedHash = 0;       // set by validBlocklistFile()   // replies the dashboard shows to the user (zh-Hant)
+static bool clockValid();                // true once SNTP has set the clock
 
 // WiFi provisioning (captive portal)
 Preferences prefs;
@@ -1426,6 +1435,8 @@ static void handleStats() {
     o.raw(",\"time\":"); o.str(tb);
   }
   o.raw(",\"upstat\":"); o.str(updateStatus.c_str());
+  o.fmt(",\"listChanged\":%ld,\"listChecked\":%ld,\"now\":%ld", (long)listChangedAt, (long)listCheckedAt,
+        clockValid() ? (long)time(nullptr) : 0L);
   o.fmt(",\"blocking\":%s,\"resumeIn\":%lu,\"defcreds\":%s,\"ota\":%s", blockingOn ? "true" : "false",
         (unsigned long)resumeIn, defcreds ? "true" : "false", ota ? "true" : "false");
   o.raw(",\"clients\":[");
@@ -1672,16 +1683,38 @@ static bool validBlocklistFile(const char* path, size_t expectSize, String& why)
   if (expectSize && sz != expectSize) { f.close(); why = "下載不完整（" + String((unsigned)sz) + "/" + String((unsigned)expectSize) + " B）"; return false; }
   static uint8_t b[HASH_BYTES * 100];   // static: this runs deep inside fetch/upload call chains
   uint64_t prev = 0; bool first = true; size_t idx = 0;
+  uint32_t fh = 2166136261u;             // FNV-1a of the bytes: did the content change?
   while (f.available()) {
     serviceDns();                        // keep resolving while a ~1 MB file is checked
     int n = f.read(b, sizeof(b)); if (n <= 0) break;
+    for (int k = 0; k < n; k++) { fh ^= b[k]; fh *= 16777619u; }
     for (int k = 0; k + HASH_BYTES <= n; k += HASH_BYTES, idx++) {
       uint64_t v = unpackHash(b + k);
       if (!first && v <= prev) { f.close(); why = "不是有效的封鎖清單檔（第 " + String((unsigned)idx) + " 筆順序錯誤）"; return false; }
       prev = v; first = false;
     }
   }
+  validatedHash = fh;
   f.close(); return true;
+}
+static bool clockValid() { return time(nullptr) > 1700000000; }
+static void saveListInfo() {
+  File f = LittleFS.open("/listinfo.cfg", "w"); if (!f) return;
+  f.printf("%08lx\n%ld\n%ld\n", (unsigned long)listHash, (long)listChangedAt, (long)listCheckedAt);
+  f.close();
+}
+static void loadListInfo() {
+  File f = LittleFS.open("/listinfo.cfg", "r"); if (!f) return;
+  listHash = strtoul(f.readStringUntil('\n').c_str(), nullptr, 16);
+  listChangedAt = (time_t)f.readStringUntil('\n').toInt();
+  listCheckedAt = (time_t)f.readStringUntil('\n').toInt();
+  f.close();
+}
+static void noteListUpdate(uint32_t h) {
+  const time_t now = clockValid() ? time(nullptr) : 0;
+  if (h != listHash || !listChangedAt) { listHash = h; listChangedAt = now; }
+  listCheckedAt = now;
+  saveListInfo();
 }
 static bool commitNewBlocklist(size_t expectSize, String& why) {   // /blocklist.new -> live
   bool ok = validBlocklistFile("/blocklist.new", expectSize, why);
@@ -1689,6 +1722,7 @@ static bool commitNewBlocklist(size_t expectSize, String& why) {   // /blocklist
     if (blocklist) blocklist.close();
     LittleFS.remove(BLOCKLIST_PATH);
     LittleFS.rename("/blocklist.new", BLOCKLIST_PATH);
+    noteListUpdate(validatedHash);
   } else {
     LittleFS.remove("/blocklist.new");
     Serial.printf("[swap] rejected: %s%s\n", why.c_str(), swapKeptLive ? " (kept current list)" : "");
@@ -2095,7 +2129,7 @@ void setup() {
     buildFlashIndex();
   }
   cacheInit();                           // before upstreamLoad(): it flushes the cache
-  loadCustom(); loadAllow(); loadBanned(); loadUpdateCfg(); upstreamLoad(); initBypass();
+  loadCustom(); loadAllow(); loadBanned(); loadUpdateCfg(); loadListInfo(); upstreamLoad(); initBypass();
   Serial.printf("custom: %d, banned: %d\n", numCustom, numBanned);
   Serial.printf("[mem] free heap %u bytes\n", (unsigned)ESP.getFreeHeap());
 
@@ -2200,7 +2234,10 @@ void setup() {
       String u = web.arg("u"); u.replace("\r", ""); u.replace("\n", ""); u.trim();
       updateUrl = u;
     }
-    if (web.hasArg("at")) updateAtMin = parseHHMM(web.arg("at"));   // "" = interval mode
+    if (web.hasArg("at")) {              // "" = interval mode
+      updateAtMin = parseHHMM(web.arg("at"));
+      fetchDay = -1;                     // a time later today still fetches today
+    }
     if (web.hasArg("h")) {               // 1 h .. 30 days (h * 3600000 must fit a uint32)
       const long h = web.arg("h").toInt();
       updateIntervalH = h < 1 ? 1 : (h > (long)MAX_UPDATE_INTERVAL_H ? MAX_UPDATE_INTERVAL_H : (uint32_t)h);
@@ -2336,10 +2373,9 @@ void loop() {
     if (updateAtMin >= 0 && clockOk && getLocalTime(&t, 0)) {
       // Daily at a fixed local time. Booting after today's slot does not fetch at once: the list
       // on flash survives reboots, and the next slot comes tomorrow.
-      static int lastDay = -1;
       const int mins = t.tm_hour * 60 + t.tm_min;
-      if (lastDay == -1) lastDay = mins >= updateAtMin ? t.tm_yday : -2;
-      if (t.tm_yday != lastDay && mins >= updateAtMin) { lastDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl); }
+      if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
+      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl); }
     } else {                               // no daily time, or no clock yet: every updateIntervalH hours
       if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
       else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl); }

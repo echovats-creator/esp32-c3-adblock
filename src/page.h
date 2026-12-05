@@ -23,6 +23,7 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <div id=credwarn style="display:none;background:#3b1d1d;border:1px solid #f85149;color:#ffb3ae;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px">
 ⚠️ <b>仍在使用預設密碼。</b><code>secrets.h</code> 裡的 WEB_PASS／OTA_PASS 還是範本值，任何人都能在公開的原始碼裡看到。請改成你自己的密碼後重新燒錄。
 </div>
+<div id=listwarn style="display:none;background:#3b2a12;border:1px solid #f0883e;color:#ffd8a8;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px"></div>
 <div id=blockbar style="display:flex;align-items:center;gap:12px;margin-bottom:14px;padding:12px 14px;background:#161b22;border:1px solid #30363d;border-radius:8px">
 <span id=blockdot style=font-size:20px>🛡️</span><b id=blockstate style=flex:1 data-on=1>封鎖中</b>
 <select id=pausedur style="background:#0d1117;border:1px solid #30363d;color:#c9d1d9;border-radius:5px;padding:5px"><option value=30>30 秒</option><option value=300 selected>5 分鐘</option><option value=1800>30 分鐘</option><option value=0>直到我手動恢復</option></select>
@@ -110,7 +111,11 @@ if(document.activeElement!=uiv)uiv.value=s.upiv||24;
 if(document.activeElement!=uat)uat.value=s.upat||'';
 if(document.activeElement!=dnsip)dnsip.value=s.dns||'';
 dnsmsg.textContent=DNS_SRC[s.dnsSource]||s.dnsSource||'';
-ustat.textContent=s.upstat||'—';
+const fd=t=>{if(!t)return '未知';let d=new Date(t*1000);return (d.getMonth()+1)+'/'+d.getDate()+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
+ustat.textContent=(s.upstat||'—')+' · 清單內容最後變動 '+fd(s.listChanged)+' · 最後成功下載 '+fd(s.listChecked);
+let staleD=(s.now&&s.listChanged)?Math.floor((s.now-s.listChanged)/86400):-1,failed=s.upurl&&/^(已拒絕|下載失敗|無法)/.test(s.upstat||'');
+if(s.upurl&&(staleD>=2||failed)){listwarn.style.display='block';listwarn.innerHTML='⚠️ '+(staleD>=2?'<b>封鎖清單已經 '+staleD+' 天沒有新內容。</b>雲端（GitHub）可能沒有產生新清單，請到 GitHub 專案的 Actions 頁面查看。':'')+(failed?' 最近一次下載：'+esc(s.upstat):'')}
+else listwarn.style.display='none';
 }finally{loading=false}}
 function addDom(){let d=dom.value.trim();if(d){fetch('/addblock?d='+encodeURIComponent(d),{headers:CSRF_HDRS}).then(r=>{if(r.ok)dom.value='';return chk(r)})}}
 ct.addEventListener('click',e=>{if(e.target.classList.contains('ban'))fetch('/ban?ip='+e.target.dataset.ip,{headers:CSRF_HDRS}).then(chk)});
