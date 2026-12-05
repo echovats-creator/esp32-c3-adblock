@@ -12,7 +12,6 @@ on:
     # is harmless: the false-positive guard compares it with whatever is published.
     - cron: "17 19 * * *"   # 19:17 UTC = 03:17 Taiwan time
     - cron: "37 20 * * *"   # 20:37 UTC = 04:37 Taiwan time (backup)
-    - cron: "48 1 * * *"   # TEMPORARY schedule test, remove after
   workflow_dispatch:
 
 permissions:
