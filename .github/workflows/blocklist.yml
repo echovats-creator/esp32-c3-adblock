@@ -7,7 +7,11 @@ name: blocklist
 # suddenly blocks many popular sites: the device then keeps the list it has.
 on:
   schedule:
-    - cron: "17 19 * * *"   # every day 19:17 UTC = 03:17 Taiwan time
+    # GitHub may delay or drop a scheduled run (it skipped the first one, 2026-12-05), so there
+    # are two; both finish well before the device fetches at 05:17. A second build the same day
+    # is harmless: the false-positive guard compares it with whatever is published.
+    - cron: "17 19 * * *"   # 19:17 UTC = 03:17 Taiwan time
+    - cron: "37 20 * * *"   # 20:37 UTC = 04:37 Taiwan time (backup)
   workflow_dispatch:
 
 permissions:
