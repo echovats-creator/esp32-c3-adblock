@@ -35,6 +35,7 @@
   #include "esp_task_wdt.h"     // loop watchdog (see startWdt)
   #include "esp_system.h"       // esp_reset_reason()
 #endif
+#include "app_allow.h"   // APP_ALLOW_DOMAINS: apps that are never blocked
 #include "secrets.h"   // WIFI_SSID / WIFI_PASS — used only as a FALLBACK if no creds
                        // have been provisioned via the captive portal (copy secrets.example.h)
 
@@ -631,8 +632,27 @@ static const char* const DOH_HOSTS[] = {
 static const int NUM_DOH = sizeof(DOH_HOSTS) / sizeof(DOH_HOSTS[0]);
 static uint64_t dohHash[NUM_DOH];
 uint32_t bypassBlocked = 0, cnameBlocked = 0;
+// Built-in "never block" apps (src/app_allow.h, generated from tools/allow_apps.txt).
+static const int NUM_APP_ALLOW = sizeof(APP_ALLOW_DOMAINS) / sizeof(APP_ALLOW_DOMAINS[0]);
+static uint64_t appAllowHash[NUM_APP_ALLOW];
 static void initBypass() {
   for (int i = 0; i < NUM_DOH; i++) dohHash[i] = fnv40(DOH_HOSTS[i], strlen(DOH_HOSTS[i]));
+  for (int i = 0; i < NUM_APP_ALLOW; i++) appAllowHash[i] = fnv40(APP_ALLOW_DOMAINS[i], strlen(APP_ALLOW_DOMAINS[i]));
+}
+static bool inAppAllow(uint64_t h) { for (int i = 0; i < NUM_APP_ALLOW; i++) if (appAllowHash[i] == h) return true; return false; }
+// True if domain is one of the built-in apps' domains or under one (walks parents, not the TLD).
+static bool isAppAllowed(const char* domain) {
+  if (!domain || !*domain) return false;
+  const char* p = domain;
+  size_t len = strlen(domain);
+  while (len) {
+    if (inAppAllow(fnv40(p, len))) return true;
+    const char* dot = strchr(p, '.'); if (!dot) break;
+    const char* next = dot + 1; if (!strchr(next, '.')) break;
+    len -= (size_t)(next - p);
+    p = next;
+  }
+  return false;
 }
 static bool inDoh(uint64_t h) {
 #if BLOCK_DNS_BYPASS
@@ -680,6 +700,7 @@ static bool inAllow(uint64_t h) { for (int i = 0; i < numAllow; i++) if (allowHa
 // apps such as newsbreak.com and plarium.com that a list only meant to block one host of.)
 static bool isBlocked(const char* domain) {
   if (!domain || !*domain) return false;
+  if (isAppAllowed(domain)) return false;              // built-in apps: never blocked, by anything
   const char* p = domain;
   size_t len = strlen(domain);
   // An allowlisted X also covers www.X (the dashboard stores "www.x.com" as "x.com"), even
@@ -1005,7 +1026,7 @@ static bool cnameCloaked(int n, int* qend, uint16_t* qtype) {
   char name[256];
   int off = readName(buf, n, 12, name, sizeof(name));
   if (off < 0 || off + 4 > n) return false;
-  if (isAllowedName(name)) return false;              // user said: let it through (walks parents too)
+  if (isAllowedName(name) || isAppAllowed(name)) return false;   // allowlisted / built-in app: no CNAME check
   *qtype = (buf[off] << 8) | buf[off + 1];
   off += 4; *qend = off;
   for (int i = 0; i < an && i < 32; i++) {

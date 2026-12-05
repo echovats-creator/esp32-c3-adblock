@@ -133,6 +133,15 @@ class BuildBlocklistTests(unittest.TestCase):
         self.assertFalse(bb.under_roots('notdouyin.com', roots))
         self.assertFalse(bb.under_roots('doubleclick.net', roots))
 
+    def test_firmware_app_list_matches_cloud_list(self):
+        # src/app_allow.h is generated from tools/allow_apps.txt: run tools/gen_app_allow.py
+        import re
+        import build_blocklist as bb
+        here = pathlib.Path(__file__).parent
+        roots = bb.load_app_roots(here / 'allow_apps.txt')
+        header = (here.parent / 'src' / 'app_allow.h').read_text(encoding='utf-8')
+        self.assertEqual(set(re.findall(r'^  "([^"]+)",$', header, re.M)), roots)
+
     def test_bundled_extra_and_allow_files_parse(self):
         import build_blocklist as bb
         here = pathlib.Path(__file__).parent
