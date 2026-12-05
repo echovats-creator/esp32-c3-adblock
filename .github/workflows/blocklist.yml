@@ -14,9 +14,10 @@ on:
     # is busy, worst at the start of each hour. An off-hour test ran ~5 min late but ran. Two
     # slots per hour so one dropped run is covered by the next; a run with an unchanged list
     # publishes nothing. The device checks the published .ver every 15 minutes.
+    # Since mid-November 2026 GitHub's scheduler barely creates schedule events for many repos
+    # (community reports, no fix yet): here only 1 of ~17 slots fired on 2026-12-05. Kept as is so
+    # it works again by itself once GitHub fixes it; a manual run (workflow_dispatch) always works.
     - cron: "7,37 * * * *"
-    # TEMPORARY test (2026-12-05): one run at 19:50 Taiwan time = 11:50 UTC. Remove after the test.
-    - cron: "50 11 * * *"
   workflow_dispatch:
 
 concurrency:
