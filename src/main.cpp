@@ -1928,9 +1928,10 @@ static bool fetchBlocklist(String url, bool skipIfSame = false) {
 static uint32_t lastFullFetchMs = 0;       // last full download attempt (URLs without a .ver)
 static void scheduledFetch(const String& url) {
   if (verState != VER_IDLE) return;        // a check is still running
-  // ~45 KB for TLS + 12 KB task stack, all returned when the task ends. Short of that (a
-  // flood is going on) skip this check; the next one comes soon.
-  if (ESP.getFreeHeap() < 60000 || ESP.getMaxAllocHeap() < 32000) {
+  // TLS needs ~45 KB in total (largest piece ~17 KB) + 12 KB task stack, all returned when the
+  // task ends. Normal: ~78 KB free, largest block ~25 KB (measured 2026-12-05; full downloads
+  // work there). Short of that (a flood is going on) skip this check; the next one comes soon.
+  if (ESP.getFreeHeap() < 50000 || ESP.getMaxAllocHeap() < 20000) {
     Serial.printf("[remote] check skipped, heap %u / block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     return;
   }
