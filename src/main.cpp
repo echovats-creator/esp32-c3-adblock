@@ -86,6 +86,17 @@ static const uint64_t HASH_MASK = (1ULL << (HASH_BYTES * 8)) - 1;
 #define MAX_PENDING 64       // 16 overflowed in a 200-query burst test (2 drops); 64 ~ 2.5 KB RAM
 #endif
 static const uint32_t PENDING_TTL_MS = 2500;
+// Hedging: a client's query still unanswered after HEDGE_MS is sent to the other resolver too
+// (hedgeTarget()) and whichever answer arrives first is relayed. One lost UDP packet used to cost
+// an Android client 5 s (its first retry) and a failure in its resolver statistics; after enough
+// failures Android skips this box for 30 minutes and uses its other DNS server (seen 2026-12-05).
+// A copy of each query waits in a small pool until it is answered or hedged; a query longer than
+// HEDGE_BYTES, or one arriving while the pool is full, is simply not hedged.
+static const uint32_t HEDGE_MS = 800;
+#ifndef HEDGE_SLOTS
+#define HEDGE_SLOTS 8        // 768 B; answers take ~20 ms, so few copies are held at once (RAM is tight, see DNS_CACHE_SMALL)
+#endif
+#define HEDGE_BYTES 96
 // DNS answer cache: fixed slots allocated once (no heap churn). Replies larger than a slot
 // are simply not cached. TTLs follow the upstream answer, capped as below.
 // Two slot sizes, allocated once (no heap churn). Measured 2026-12-03 over the 600 most-queried
@@ -93,6 +104,10 @@ static const uint32_t PENDING_TTL_MS = 2500;
 // slots hold 104 answers in ~28 KB, where 64 uniform 384-byte slots held 64 in 26 KB.
 // (Sizes were trimmed 2026-12-04: a ~50k queries/s flood lets the WiFi driver claim ~50 KB of
 // receive buffers, and with 59 KB free the radio ran out of memory and stopped passing packets.)
+// Not more (tried 2026-12-05): 96 small slots (+3.7 KB) left ~16 KB of heap (largest block ~7.6 KB)
+// when a list download opened its TLS connection, and mbedTLS failed to allocate ("SSL - Memory
+// allocation failed"); the one download that did connect starved the WiFi of receive buffers and
+// lost 24 % of DNS queries. With 80 the heap bottoms out at ~20 KB, which works.
 #ifndef DNS_CACHE_SMALL
 #define DNS_CACHE_SMALL 80
 #endif
@@ -108,6 +123,13 @@ static const uint32_t CACHE_NEG_TTL_S = 60;     // NXDOMAIN / no-data answers: a
 // never wait on the upstream resolver when their short CDN TTLs (often 20-60 s) run out.
 static const uint32_t CACHE_STALE_S     = 7200;
 static const uint32_t STALE_SERVE_TTL_S = 30;
+// Names whose answer lives under a minute are being load-balanced (Douyin's live-stream and API
+// hosts: 3-30 s, measured 2026-12-05). Hours-old answers for them can point a player at an edge
+// the CDN has since moved traffic off, so they are served stale for at most 5 minutes, and with
+// their own TTL: an app that keeps using the name still never waits, an idle one gets a fresh
+// answer the next time.
+static const uint32_t SHORT_TTL_MS      = 60000;
+static const uint32_t STALE_SHORT_MS    = 300000;
 // Self-recovery. WDT_TIMEOUT_S must exceed the longest legitimately blocking call, which
 // is the HTTPS GET of a remote blocklist (connect + TLS handshake + headers, possibly twice
 // because of the GitHub -> CDN redirect). Long loops feed it via feedWdt().
@@ -165,10 +187,17 @@ struct Dev { uint32_t ip; uint8_t mac[6]; uint32_t blocked, allowed, lastSeen, l
 uint32_t upLimited = 0;
 Dev clients[MAX_CLIENTS]; int numClients = 0;
 
-// upstream queries in flight (see forwardUpstream / handleUpstream); lseq = query-log row
-struct Pend { uint64_t qh; uint32_t t0, cip, upip, lseq; uint16_t wid, cid, cport, ql; bool used; };
+// upstream queries in flight (see forwardUpstream / handleUpstream); lseq = query-log row;
+// upip2 = the resolver a slow query was also sent to (0 = not hedged); hb = hedge copy + 1 (0 = none)
+struct Pend { uint64_t qh; uint32_t t0, cip, upip, lseq, upip2; uint16_t wid, cid, cport, ql; bool used; uint8_t hb; };
 static Pend pend[MAX_PENDING];
 uint32_t upTimeouts = 0, upDropped = 0;
+uint32_t upHedged = 0, upHedgeWins = 0;   // queries also sent to the other resolver / answered by it first
+static_assert(HEDGE_SLOTS <= 16 && HEDGE_BYTES <= 255, "hedgeUsed is a 16-bit mask, hedgeLen a byte");
+static uint8_t  hedgeBuf[HEDGE_SLOTS][HEDGE_BYTES];
+static uint8_t  hedgeLen[HEDGE_SLOTS];
+static uint16_t hedgeUsed = 0;            // bit k set = hedgeBuf[k] holds a query
+static void hedgeFree(Pend& p) { if (p.hb) { hedgeUsed &= (uint16_t)~(1u << (p.hb - 1)); p.hb = 0; } }
 
 // DNS answer cache (see the "answer cache" section)
 // refreshAt: when a background refresh of this (stale) entry was sent, 0 = none pending
@@ -899,7 +928,8 @@ static bool upstreamToken(Dev* c) {
 // Persisted in /upstream.cfg ("router" or an IPv4 address; absent = built-in).
 enum UpstreamMode { UP_BUILTIN, UP_ROUTER, UP_CUSTOM };
 static UpstreamMode upstreamMode = UP_BUILTIN;
-// Failover: after FAILOVER_TIMEOUTS unanswered queries in a row, switch to the alternate
+// Failover: after FAILOVER_TIMEOUTS queries in a row that the current resolver did not answer
+// in time (unanswered, or answered only by the hedge), switch to the alternate
 // resolver (built-in mode: UPSTREAM_BACKUP; router/custom mode: the built-in UPSTREAM, so a
 // dead router or custom DNS can't take the whole LAN down). After ALT_RETRY_MS the preferred
 // one is tried again — the old code never switched back, so one WiFi hiccup could leave the
@@ -909,6 +939,7 @@ static const uint32_t ALT_RETRY_MS      = 30UL * 60 * 1000;
 static bool         upAlt            = false;    // currently on the alternate resolver
 static uint32_t     altSince         = 0, lastSwitchMs = 0;
 static uint32_t     consecTimeouts   = 0;        // unanswered upstream queries in a row
+static uint32_t     primaryMiss      = 0;        // ... plus those only the hedge answered (failover)
 static uint32_t     lastHealMs       = 0;        // rate-limits the WiFi self-heal kick
 static uint32_t     lastQueryRxMs    = 0;        // last DNS query received from the LAN
 static uint32_t     lastUpReplyMs    = 0;        // last reply received from an upstream resolver
@@ -931,7 +962,7 @@ static void syncSystemDns() {
 // flush = false for a failover switch: cached answers are still valid, keep them.
 static void upstreamApply(bool flush = true) {
   if (flush) cacheFlush();               // answers came from the previous upstream
-  consecTimeouts = 0;
+  consecTimeouts = 0; primaryMiss = 0;
   const IPAddress self = WiFi.localIP();
   IPAddress pref = UPSTREAM; const char* src = "built-in";
   if (upstreamMode == UP_CUSTOM) {
@@ -1100,7 +1131,10 @@ static void cacheInit() {
 }
 static void cacheFlush() { for (int i = 0; i < DNS_CACHE_SLOTS; i++) dcache[i].len = 0; }
 // How long past its TTL an entry may still be served (blocks and negative answers: never).
-static inline uint32_t staleMs(const CacheEnt& e) { return (e.negative || e.cloaked) ? 0 : CACHE_STALE_S * 1000UL; }
+static inline uint32_t staleMs(const CacheEnt& e) {
+  if (e.negative || e.cloaked) return 0;
+  return e.ttlMs < SHORT_TTL_MS ? STALE_SHORT_MS : CACHE_STALE_S * 1000UL;
+}
 static void cacheDrop(uint64_t key) { for (int i = 0; i < DNS_CACHE_SLOTS; i++) if (dcache[i].len && dcache[i].key == key) dcache[i].len = 0; }
 
 // Store the upstream reply in buf[0..n) if it is cacheable.
@@ -1161,7 +1195,8 @@ static int cacheServe(int qend, uint32_t cip, uint16_t cport) {
     out[0] = buf[0]; out[1] = buf[1];                           // the client's own transaction id...
     memcpy(out + 12, buf + 12, qend - 12);                      // ...and its question, letter case included
     if (stale) {                                                // short TTL: the client asks again soon
-      walkRRs(out, e.len, [&](int t) { wr32(out + t, STALE_SERVE_TTL_S); });
+      const uint32_t st = e.ttlMs < STALE_SERVE_TTL_S * 1000UL ? (e.ttlMs + 999) / 1000 : STALE_SERVE_TTL_S;
+      walkRRs(out, e.len, [&](int t) { wr32(out + t, st); });
     } else {
       const uint32_t elapsed = age / 1000;                      // count TTLs down to what is left
       walkRRs(out, e.len, [&](int t) { const uint32_t v = rd32(out + t); wr32(out + t, v > elapsed + 1 ? v - elapsed : 1); });
@@ -1184,6 +1219,8 @@ static int cacheServe(int qend, uint32_t cip, uint16_t cport) {
 // handleUpstream() relays replies as they arrive, from the main loop.
 // Issue #10 still holds: a reply is only accepted if its txid, source address/port and
 // question section (case-insensitive 64-bit hash) match the query, and the client's txid is restored.
+// The resolver a slow query is also asked: the one failover would switch to.
+static uint32_t hedgeTarget() { return (uint32_t)(upstreamDns == UPSTREAM ? UPSTREAM_BACKUP : UPSTREAM); }
 static void forwardUpstream(int qlen, int qend, uint32_t cip, uint16_t cport, uint32_t lseq) {
   const uint32_t now = millis();
   int slot = -1, oldest = 0; uint32_t oldAge = 0;
@@ -1193,7 +1230,7 @@ static void forwardUpstream(int qlen, int qend, uint32_t cip, uint16_t cport, ui
     if (age >= oldAge) { oldAge = age; oldest = i; }
   }
   if (slot < 0) { slot = oldest; upDropped++; }          // table full: give up on the oldest
-  pend[slot].used = false;
+  hedgeFree(pend[slot]); pend[slot].used = false;
   uint16_t wid; bool clash;
   do {                                                   // txid unique among in-flight queries
     wid = rand16(); clash = false;
@@ -1202,11 +1239,18 @@ static void forwardUpstream(int qlen, int qend, uint32_t cip, uint16_t cport, ui
   Pend& p = pend[slot];
   p.cid = ((uint16_t)buf[0] << 8) | buf[1];
   p.cip = cip; p.cport = cport; p.t0 = now; p.wid = wid; p.upip = (uint32_t)upstreamDns; p.lseq = lseq;
+  p.upip2 = 0; p.hb = 0;
   const int ql = qend - 12;                              // question section (qend = 0 if unparsed)
   p.ql = (ql > 0 && qend <= qlen) ? (uint16_t)ql : 0;
   p.qh = p.ql ? dnsCacheKey(buf, 12 + p.ql) : 0;
   p.used = true;
   buf[0] = wid >> 8; buf[1] = wid & 0xFF;
+  // Keep a copy (same txid) for hedging; not for the box's own queries (cip 0).
+  if (cip && qlen <= HEDGE_BYTES && hedgeUsed != (uint16_t)((1u << HEDGE_SLOTS) - 1)) {
+    int k = 0; while (hedgeUsed & (1u << k)) k++;
+    memcpy(hedgeBuf[k], buf, qlen); hedgeLen[k] = (uint8_t)qlen;
+    hedgeUsed |= (uint16_t)(1u << k); p.hb = (uint8_t)(k + 1);
+  }
   udpSend(false, (uint32_t)upstreamDns, UPSTREAM_PORT, buf, qlen);
 }
 // Relay upstream replies to the clients waiting for them; expire unanswered queries; fail over.
@@ -1220,7 +1264,7 @@ static bool handleUpstream() {
     const uint16_t wid = ((uint16_t)buf[0] << 8) | buf[1];
     for (int i = 0; i < MAX_PENDING; i++) {
       Pend& p = pend[i];
-      if (!p.used || p.wid != wid || p.upip != rip) continue;
+      if (!p.used || p.wid != wid || (p.upip != rip && p.upip2 != rip)) continue;
       if (p.ql && (n < 12 + p.ql || dnsCacheKey(buf, 12 + p.ql) != p.qh)) break;  // not ours: keep waiting
       lastUpReplyMs = millis();
       int len = n, qe = 0; uint16_t qt = 0;
@@ -1243,26 +1287,36 @@ static bool handleUpstream() {
         buf[0] = p.cid >> 8; buf[1] = p.cid & 0xFF;
         udpSend(true, p.cip, p.cport, buf, len);
       }
-      p.used = false;
+      if (rip == p.upip) primaryMiss = 0;                // the current resolver answered
+      else { upHedgeWins++; primaryMiss++; }             // only the other one did (in time)
+      hedgeFree(p); p.used = false;
       consecTimeouts = 0;                                // data plane confirmed alive
       break;
     }
   }
   const uint32_t now = millis();
   for (int i = 0; i < MAX_PENDING; i++) {
-    if (pend[i].used && now - pend[i].t0 > PENDING_TTL_MS) {
-      pend[i].used = false;
+    Pend& p = pend[i];
+    if (!p.used) continue;
+    const uint32_t age = now - p.t0;
+    if (age > PENDING_TTL_MS) {
+      hedgeFree(p); p.used = false;
       upTimeouts++;
-      consecTimeouts++;
+      consecTimeouts++; primaryMiss++;
+    } else if (p.hb && age >= HEDGE_MS) {               // slow: ask the other resolver as well
+      const uint32_t h = hedgeTarget();
+      const int k = p.hb - 1;
+      if (h != p.upip && udpSend(false, h, UPSTREAM_PORT, hedgeBuf[k], hedgeLen[k])) { p.upip2 = h; upHedged++; }
+      hedgeFree(p);                                      // one hedge per query: the copy is done
     }
   }
   // ">=" (the old "== 8" never fired when several queries expired in the same pass, and the
   // box re-kicked its WiFi every 45 s instead of failing over).
-  if (consecTimeouts >= FAILOVER_TIMEOUTS && now - lastSwitchMs > 15000UL) {
+  if (primaryMiss >= FAILOVER_TIMEOUTS && now - lastSwitchMs > 15000UL) {
     lastSwitchMs = now; altSince = now;
     upAlt = !upAlt;
-    upstreamApply(false);                                // resets consecTimeouts, keeps the cache
-    Serial.printf("[dns] %u upstream timeouts in a row -> now using %s (%s)\n", (unsigned)FAILOVER_TIMEOUTS,
+    upstreamApply(false);                                // resets the counters, keeps the cache
+    Serial.printf("[dns] %u queries in a row not answered in time -> now using %s (%s)\n", (unsigned)FAILOVER_TIMEOUTS,
                   upstreamDns.toString().c_str(), upstreamSource);
   } else if (upAlt && now - altSince > ALT_RETRY_MS) {
     upAlt = false; lastSwitchMs = now;
@@ -1438,6 +1492,7 @@ static void handleStats() {
   o.fmt(",\"uptime\":\"%lu 天 %lu 時 %lu 分\"", (unsigned long)(up / 86400), (unsigned long)((up % 86400) / 3600), (unsigned long)((up % 3600) / 60));
   o.raw(",\"reset\":"); o.str(bootReason.c_str());
   o.fmt(",\"upTimeouts\":%lu,\"upDropped\":%lu,\"pending\":%d", (unsigned long)upTimeouts, (unsigned long)upDropped, pending);
+  o.fmt(",\"upHedged\":%lu,\"upHedgeWins\":%lu", (unsigned long)upHedged, (unsigned long)upHedgeWins);
   o.fmt(",\"rxOverflow\":%lu,\"rxOversize\":%lu,\"txFail\":%lu,\"upLimited\":%lu", (unsigned long)rxOverflow,
         (unsigned long)rxOversize, (unsigned long)txFail, (unsigned long)upLimited);
   o.fmt(",\"cnameBlocked\":%lu,\"bypassBlocked\":%lu", (unsigned long)cnameBlocked, (unsigned long)bypassBlocked);
@@ -1461,11 +1516,13 @@ static void handleStats() {
   o.fmt(",\"blocking\":%s,\"resumeIn\":%lu,\"defcreds\":%s,\"ota\":%s", blockingOn ? "true" : "false",
         (unsigned long)resumeIn, defcreds ? "true" : "false", ota ? "true" : "false");
   o.raw(",\"clients\":[");
+  const uint32_t nowMs = millis();        // "idle" = seconds since the device last sent a query
   for (int i = 0; i < numClients; i++) {
     const Dev& c = clients[i]; const uint8_t* m = c.mac;
     o.raw(i ? ",{\"ip\":" : "{\"ip\":"); o.ip(c.ip);
     o.fmt(",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\"", m[0], m[1], m[2], m[3], m[4], m[5]);
-    o.fmt(",\"blocked\":%lu,\"allowed\":%lu,\"limited\":%lu,\"banned\":%s}", (unsigned long)c.blocked, (unsigned long)c.allowed, (unsigned long)c.limited,
+    o.fmt(",\"blocked\":%lu,\"allowed\":%lu,\"limited\":%lu,\"idle\":%lu,\"banned\":%s}", (unsigned long)c.blocked, (unsigned long)c.allowed, (unsigned long)c.limited,
+          (unsigned long)((nowMs - c.lastSeen) / 1000),
           isBannedIP(c.ip) ? "true" : "false");
   }
   o.raw("],\"custom\":[");
@@ -1976,8 +2033,17 @@ static bool receiveList(ListConn& c) {
   WiFiClient* stream = c.http->getStreamPtr(); size_t total = 0; uint32_t idle = millis();
   bool writeErr = false, timedOut = false;
   const uint32_t t0 = millis();
+  size_t shown = 0;
   while (c.http->connected() && (len < 0 || (int)total < len)) {
     serviceDns();                        // the download used to stop all DNS for 10-30 s
+    // The dashboard too (it was unreachable for the ~25 s body). Safe here: this runs from the
+    // loop, never from a web handler, and the handlers that touch the list files refuse while
+    // verState != VER_IDLE (upload: "清單正在背景更新"; 立即下載: busy). Low heap -> busyReply().
+    web.handleClient();
+    if (len > 0 && total - shown >= (size_t)len / 10) {   // progress for the dashboard, every 10 %
+      shown = total;
+      updateStatus = "下載新清單中… " + String((unsigned)(total * 100ULL / (size_t)len)) + "%";
+    }
     size_t avail = stream->available();
     if (avail) {
       int n = stream->readBytes(b, avail > sizeof(b) ? sizeof(b) : avail);
@@ -2009,8 +2075,9 @@ static bool receiveList(ListConn& c) {
     const uint32_t t2 = millis();
     if (ok) installNewList(h, ixOk);
     else LittleFS.remove("/blocklist.idx");
-    Serial.printf("[remote] body %lu ms, check %lu ms, swap %lu ms, index %s\n", (unsigned long)(t1 - t0),
-                  (unsigned long)(t2 - t1), (unsigned long)(millis() - t2), ixOk ? "collected" : "rebuilt");
+    Serial.printf("[remote] body %lu ms, check %lu ms, swap %lu ms, index %s, loop stack left %u B\n",
+                  (unsigned long)(t1 - t0), (unsigned long)(t2 - t1), (unsigned long)(millis() - t2),
+                  ixOk ? "collected" : "rebuilt", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   }
   if (!ok) {
     LittleFS.remove("/blocklist.new");
@@ -2595,30 +2662,34 @@ void loop() {
   watchHealth();
   pollScheduledFetch();
   if (updateUrl.length()) {               // remote blocklist auto-update
+    // Once a second is plenty for minute-granular slots (this ran getLocalTime() twice on every
+    // loop pass, ~2,000 times a second when idle).
     const uint32_t now = millis();
-    struct tm t;
-    static uint32_t lastClockCheck = 0;
-    static bool clockOk = false;
-    if (now - lastClockCheck >= 1000) { lastClockCheck = now; clockOk = getLocalTime(&t, 0) && t.tm_year > 120; }
-    if (updateAtMin >= 0 && clockOk && getLocalTime(&t, 0)) {
-      // Daily at a fixed local time. Booting after today's slot does not fetch at once: the list
-      // on flash survives reboots, and the next slot comes tomorrow.
-      const int mins = t.tm_hour * 60 + t.tm_min;
-      if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
-      if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; scheduledFetch(updateUrl); }
-    } else if (clockOk && getLocalTime(&t, 0)) {
-      // "Every 1 hour" checks the 9-byte .ver every 15 minutes (at :05 :20 :35 :50): GitHub may
-      // run the on-the-hour build late, and whenever it publishes, the device has it within
-      // 15 minutes. Longer intervals check every N hours at hh:30. A full download happens
-      // only when the list changed.
-      static long lastSlot = -1;
-      const long periodS = updateIntervalH == 1 ? 900 : (long)updateIntervalH * 3600;
-      const long slot = (long)((time(nullptr) - (updateIntervalH == 1 ? 300 : 1800)) / periodS);
-      if (lastSlot == -1) lastSlot = slot;   // booting: wait for the next slot
-      if (slot != lastSlot) { lastSlot = slot; lastCheckMs = now; scheduledFetch(updateUrl); }
-    } else {                               // no clock yet: every updateIntervalH hours since boot
-      if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
-      else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; scheduledFetch(updateUrl); }
+    static uint32_t lastSchedTick = 0;
+    if (now - lastSchedTick >= 1000) {
+      lastSchedTick = now;
+      struct tm t;
+      const bool clockOk = getLocalTime(&t, 0) && t.tm_year > 120;
+      if (updateAtMin >= 0 && clockOk) {
+        // Daily at a fixed local time. Booting after today's slot does not fetch at once: the list
+        // on flash survives reboots, and the next slot comes tomorrow.
+        const int mins = t.tm_hour * 60 + t.tm_min;
+        if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
+        if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; scheduledFetch(updateUrl); }
+      } else if (clockOk) {
+        // "Every 1 hour" checks the 9-byte .ver every 15 minutes (at :05 :20 :35 :50): GitHub may
+        // run the cloud build late, and whenever it publishes, the device has it within 15
+        // minutes. Longer intervals check every N hours at hh:30. A full download happens only
+        // when the list changed.
+        static long lastSlot = -1;
+        const long periodS = updateIntervalH == 1 ? 900 : (long)updateIntervalH * 3600;
+        const long slot = (long)((time(nullptr) - (updateIntervalH == 1 ? 300 : 1800)) / periodS);
+        if (lastSlot == -1) lastSlot = slot;   // booting: wait for the next slot
+        if (slot != lastSlot) { lastSlot = slot; lastCheckMs = now; scheduledFetch(updateUrl); }
+      } else {                               // no clock yet: every updateIntervalH hours since boot
+        if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
+        else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; scheduledFetch(updateUrl); }
+      }
     }
   }
   if (!busy) delay(1);   // sleep only when idle: full speed under load, cool when quiet

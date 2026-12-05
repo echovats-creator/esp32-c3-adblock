@@ -30,7 +30,7 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <button id=pausebtn onclick=togglePause()>暫停</button></div>
 <div class=cards id=sys></div>
 <div id=diag style="color:#8b949e;font-size:12px;margin:-6px 0 16px"></div>
-<h2>裝置</h2><table id=ct><thead><tr><th>裝置 IP</th><th>MAC</th><th>已封鎖</th><th>已放行</th><th title="查詢太多被暫時不回應的次數">限流</th><th></th></tr></thead><tbody></tbody></table>
+<h2>裝置</h2><table id=ct><thead><tr><th>裝置 IP</th><th>MAC</th><th>已封鎖</th><th>已放行</th><th title="這台裝置最後一次來查詢網址是多久以前。超過 10 分鐘變灰：裝置可能在睡眠，或暫時改用了別的 DNS">最後查詢</th><th title="查詢太多被暫時不回應的次數">限流</th><th></th></tr></thead><tbody></tbody></table>
 <h2>最近查詢</h2>
 <div style=margin-bottom:8px><button onclick=loadLog()>載入／重新整理</button>
 <select id=lf onchange=drawLog() style="background:#0d1117;border:1px solid #30363d;color:#c9d1d9;border-radius:5px;padding:5px"><option value=a>全部</option><option value=b>只看封鎖</option><option value=o>只看放行</option></select>
@@ -74,6 +74,7 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <div style=margin-bottom:18px><button onclick="if(confirm('要清除已儲存的 WiFi 並重新開機進入設定模式嗎？'))forgetWifi()">清除 WiFi 設定</button></div>
 </div><script>
 function fmt(n){return Number(n||0).toLocaleString()}
+function since(s){return s==null?'—':s<60?'剛剛':s<3600?Math.floor(s/60)+' 分前':s<86400?Math.floor(s/3600)+' 小時前':Math.floor(s/86400)+' 天前'}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 // A plain <img>/<form> CSRF can't set a custom header, only same-origin fetch()
 // can — so requiring this on every mutating request blocks drive-by CSRF even
@@ -99,10 +100,10 @@ sys.innerHTML=[['累計封鎖',fmt(s.blocked),'b'],['累計放行',fmt(s.allowed
 ['快取命中率',hitPct+'% ('+(s.cacheUsed||0)+'/'+(s.cacheSlots||0)+')','a'],['裝置數',s.clients.length,''],['WiFi 訊號',s.rssi+' dBm',''],['溫度',s.temp+' °C',''],
 ['可用記憶體',Math.round(s.heap/1024)+' KB',''],['運行時間',esc(s.uptime),'']]
 .map(c=>`<div class=card><div class="v ${c[2]}">${c[1]}</div><div class=l>${c[0]}</div></div>`).join('');
-diag.textContent='上次啟動：'+(s.reset||'—')+' · 最大連續記憶體：'+Math.round((s.maxBlock||0)/1024)+' KB · 轉發佇列：'+(s.pending||0)+'（逾時 '+fmt(s.upTimeouts)+'／丟棄 '+fmt(s.upDropped)+'） · 接收佇列滿 '+fmt(s.rxOverflow)+' · 送出失敗 '+fmt(s.txFail)+' · 過期快取先用 '+fmt(s.cacheStale)+' · 限流未回應 '+fmt(s.upLimited)+' · 裝置時間 '+(s.time||'未校時');
+diag.textContent='上次啟動：'+(s.reset||'—')+' · 最大連續記憶體：'+Math.round((s.maxBlock||0)/1024)+' KB · 轉發佇列：'+(s.pending||0)+'（逾時 '+fmt(s.upTimeouts)+'／丟棄 '+fmt(s.upDropped)+'／太慢改問備用 '+fmt(s.upHedged)+'，備用先回 '+fmt(s.upHedgeWins)+'） · 接收佇列滿 '+fmt(s.rxOverflow)+' · 送出失敗 '+fmt(s.txFail)+' · 過期快取先用 '+fmt(s.cacheStale)+' · 限流未回應 '+fmt(s.upLimited)+' · 裝置時間 '+(s.time||'未校時');
 ct.tBodies[0].innerHTML=s.clients.sort((a,b)=>(b.blocked+b.allowed)-(a.blocked+a.allowed)).map(c=>
 `<tr><td>${c.ip}${c.banned?' <span class=tag style=color:#f85149>已封鎖</span>':''}</td><td>${c.mac}</td>
-<td class=b>${fmt(c.blocked)}</td><td class=a>${fmt(c.allowed)}</td><td${c.limited?' style=color:#f0883e':''}>${c.limited?fmt(c.limited):'—'}</td>
+<td class=b>${fmt(c.blocked)}</td><td class=a>${fmt(c.allowed)}</td><td${c.idle>=600?' style=color:#8b949e':''}>${since(c.idle)}</td><td${c.limited?' style=color:#f0883e':''}>${c.limited?fmt(c.limited):'—'}</td>
 <td><button class=ban data-ip="${c.ip}">${c.banned?'解除封鎖':'封鎖裝置'}</button></td></tr>`).join('');
 cl.tBodies[0].innerHTML=s.custom.map(d=>`<tr><td>${esc(d)}</td><td style=text-align:right><button class=rmbtn data-d="${esc(d)}">移除</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
 al.tBodies[0].innerHTML=(s.allow||[]).map(d=>`<tr><td class=a>${esc(d)}</td><td style=text-align:right><button class=unalw data-d="${esc(d)}">移除</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
