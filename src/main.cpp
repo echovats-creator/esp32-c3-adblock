@@ -1693,30 +1693,46 @@ static void beginBlocklistSwap(size_t expected) {    // expected = incoming size
   Serial.printf("[swap] incoming ~%u B, free %u B -> %s\n", (unsigned)expected, (unsigned)fsFree(),
                 swapKeptLive ? "keeping live list during update" : "freed live list first");
 }
-// Valid = non-empty, whole 5-byte entries, complete (if the size was announced), and
-// strictly ascending. The ordering check rejects HTML error pages, other forks' formats
-// and corrupted files, which the old "size % 5 == 0" test let through.
-static bool validBlocklistFile(const char* path, size_t expectSize, String& why) {
+// onLoop: serve DNS between chunks (the loop task must keep answering); the background list job
+// passes false. ix: when non-null, also collects the INDEX_ENTRIES first-level index entries that
+// buildFlashIndex() would read, in the same pass (*ixDone = all of them found).
+static bool checkListFile(const char* path, size_t expectSize, String& why, uint32_t& hashOut,
+                          uint8_t* b, size_t bLen, bool onLoop, uint8_t* ix = nullptr, bool* ixDone = nullptr) {
   File f = LittleFS.open(path, "r");
   if (!f) { why = "找不到檔案"; return false; }
   size_t sz = f.size();
   if (!sz || sz % HASH_BYTES) { f.close(); why = "檔案大小 " + String((unsigned)sz) + " 不是 5 的倍數"; return false; }
   if (expectSize && sz != expectSize) { f.close(); why = "下載不完整（" + String((unsigned)sz) + "/" + String((unsigned)expectSize) + " B）"; return false; }
-  static uint8_t b[HASH_BYTES * 100];   // static: this runs deep inside fetch/upload call chains
+  const uint32_t n = sz / HASH_BYTES;
   uint64_t prev = 0; bool first = true; size_t idx = 0;
+  int nextI = 0; uint32_t nextPos = 0;   // index entry nextI sits at list position nextPos
   uint32_t fh = 2166136261u;             // FNV-1a of the bytes: did the content change?
   while (f.available()) {
-    serviceDns();                        // keep resolving while a ~1 MB file is checked
-    int n = f.read(b, sizeof(b)); if (n <= 0) break;
-    for (int k = 0; k < n; k++) { fh ^= b[k]; fh *= 16777619u; }
-    for (int k = 0; k + HASH_BYTES <= n; k += HASH_BYTES, idx++) {
+    if (onLoop) serviceDns();            // keep resolving while a ~1 MB file is checked
+    int got = f.read(b, bLen); if (got <= 0) break;
+    for (int k = 0; k < got; k++) { fh ^= b[k]; fh *= 16777619u; }
+    for (int k = 0; k + HASH_BYTES <= got; k += HASH_BYTES, idx++) {
       uint64_t v = unpackHash(b + k);
       if (!first && v <= prev) { f.close(); why = "不是有效的封鎖清單檔（第 " + String((unsigned)idx) + " 筆順序錯誤）"; return false; }
       prev = v; first = false;
+      while (ix && nextI < INDEX_ENTRIES && nextPos == idx) {
+        memcpy(ix + (size_t)nextI * HASH_BYTES, b + k, HASH_BYTES);
+        nextI++;
+        nextPos = (uint32_t)((uint64_t)nextI * (n - 1) / (INDEX_ENTRIES - 1));
+      }
     }
   }
-  validatedHash = fh;
-  f.close(); return true;
+  f.close();
+  if (ixDone) *ixDone = ix && nextI == INDEX_ENTRIES;
+  hashOut = fh;
+  return true;
+}
+// Valid = non-empty, whole 5-byte entries, complete (if the size was announced), and
+// strictly ascending. The ordering check rejects HTML error pages, other forks' formats
+// and corrupted files, which the old "size % 5 == 0" test let through.
+static bool validBlocklistFile(const char* path, size_t expectSize, String& why) {
+  static uint8_t b[HASH_BYTES * 100];   // static: this runs deep inside fetch/upload call chains
+  return checkListFile(path, expectSize, why, validatedHash, b, sizeof(b), true);
 }
 static bool clockValid() { return time(nullptr) > 1700000000; }
 static void saveListInfo() {
@@ -1753,12 +1769,18 @@ static bool commitNewBlocklist(size_t expectSize, String& why) {   // /blocklist
   return ok;
 }
 
+// State of the background list job (see "background list job" below); the upload handler checks it
+// because both write /blocklist.new.
+enum : uint8_t { VER_IDLE = 0, VER_BUSY, VER_SAME, VER_CHANGED, VER_ERROR, VER_NONE, VER_READY, VER_FAILED, VER_NOROOM };
+static volatile uint8_t verState = VER_IDLE;
+
 // ---------- OTA blocklist update (browser upload) ----------
 static bool upOk = false;
 static bool upWriteErr = false;
 static size_t upWritten = 0;
 static String upWhy;
 static bool upAuthOk = false;
+static bool upBusy = false;              // the background list job owns /blocklist.new right now
 static File upFile;
 static void handleUploadDone() {
   if (!upAuthOk) { web.requestAuthentication(); return; }
@@ -1771,6 +1793,8 @@ static void handleUpload() {
       upAuthOk = web.header(CSRF_HEADER) == CSRF_VALUE && web.authenticate(WEB_USER, WEB_PASS);
       if (!upAuthOk) { Serial.println("[ota] blocklist upload: auth/CSRF check failed"); break; }
       upOk = false; upWriteErr = false; upWritten = 0;
+      upBusy = verState != VER_IDLE;
+      if (upBusy) { upWhy = "清單正在背景更新，請 1 分鐘後再試"; Serial.println("[ota] blocklist upload refused: list job running"); break; }
 #if defined(ESP8266)
       beginBlocklistSwap(0);                            // size unknown here: estimated from the live list
 #else
@@ -1781,14 +1805,14 @@ static void handleUpload() {
       Serial.printf("[ota] receiving %s\n", u.filename.c_str());
       break;
     case UPLOAD_FILE_WRITE:
-      if (upAuthOk) {
+      if (upAuthOk && !upBusy) {
         if (!upFile || upFile.write(u.buf, u.currentSize) != u.currentSize) upWriteErr = true;
         else upWritten += u.currentSize;
       }
       serviceDns();                      // the whole upload runs inside one handleClient() call
       break;
     case UPLOAD_FILE_END:
-      if (!upAuthOk) break;
+      if (!upAuthOk || upBusy) break;
       if (upFile) upFile.close();
       if (upWriteErr || upWritten != u.totalSize) {
         upOk = false;
@@ -1801,7 +1825,7 @@ static void handleUpload() {
       Serial.printf("[ota] %s -> %u domains\n", upOk ? "OK" : "REJECTED", numHashes);
       break;
     case UPLOAD_FILE_ABORTED:
-      if (!upAuthOk) break;
+      if (!upAuthOk || upBusy) break;
       if (upFile) upFile.close();
       LittleFS.remove("/blocklist.new"); if (!swapKeptLive) reopenBlocklist();
       Serial.println("[ota] aborted");
@@ -1837,11 +1861,12 @@ static void saveUpdateCfg() {
   f.println(updateUrl); f.println(updateIntervalH); f.print("at="); f.println(fmtHHMM(updateAtMin)); f.close();
 }
 // Cheap scheduled check: the cloud build publishes blocklist.ver (FNV-1a of blocklist.bin as 8 hex
-// digits, the hash validBlocklistFile() computes) next to the list. Same as the live list = skip
-// the 1.2 MB download and the flash rewrite. Any doubt (no .ver, HTTP error) = download as before.
-enum : uint8_t { VER_IDLE = 0, VER_BUSY, VER_SAME, VER_CHANGED, VER_ERROR, VER_NONE };
+// digits, the hash checkListFile() computes) next to the list. Same as the live list = skip
+// the 1.2 MB download and the flash rewrite.
 // VER_SAME / VER_CHANGED: read a valid .ver. VER_ERROR: network, TLS or memory trouble (try again
 // at the next check; never a reason for a 1.2 MB download). VER_NONE: this URL has no .ver.
+// The rest are results of the background download: READY = /blocklist.new checked and waiting
+// for the loop to swap it in; FAILED = nothing changed on flash; NOROOM = no space for two copies.
 static uint8_t remoteListCheck(const String& url, bool inTask = false) {
   if (!url.endsWith(".bin")) return VER_NONE;
   const String ver = url.substring(0, url.length() - 4) + ".ver";
@@ -1865,25 +1890,12 @@ static uint8_t remoteListCheck(const String& url, bool inTask = false) {
   return listHash && (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash ? VER_SAME : VER_CHANGED;
 }
 
-// Scheduled checks run the .ver request in its own FreeRTOS task: its two TLS handshakes
-// (github.com, then the CDN redirect) block ~2 s, which on the loop task stalled every DNS answer
-// (measured 2026-12-05). The loop polls verState and downloads only when the list changed.
-static volatile uint8_t verState = VER_IDLE;
-static String verUrl;
-static void verTask(void*) {
-  verState = remoteListCheck(verUrl, true);
-  vTaskDelete(nullptr);
-}
-static void scheduledFetch(const String& url);
-
-static bool fetchBlocklist(String url, bool skipIfSame = false) {
+// Inline download on the loop task: DNS is served between chunks, but the TLS handshakes, the
+// check of the finished file and the index rebuild each stall it for ~2 s. Only used when the
+// filesystem has no room for a second copy (the background job's VER_NOROOM), which the cloud
+// build's size cap prevents.
+static bool fetchBlocklist(String url) {
   url.trim(); if (!url.length()) { updateStatus = "尚未設定網址"; return false; }
-  if (skipIfSame && remoteListCheck(url) == VER_SAME) {
-    listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
-    updateStatus = "已是最新：" + String(numHashes) + " 個網域";
-    Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
-    return true;
-  }
   Serial.printf("[remote] GET %s\n", url.c_str());
   WiFiClientSecure cs;
 #if defined(ESP8266)
@@ -1946,50 +1958,179 @@ static bool fetchBlocklist(String url, bool skipIfSame = false) {
   return ok;
 }
 
-static uint32_t lastFullFetchMs = 0;       // last full download attempt (URLs without a .ver)
-static void scheduledFetch(const String& url) {
-  if (verState != VER_IDLE) return;        // a check is still running
+// ---------- background list job ----------
+// Scheduled checks, the downloads they lead to, the 5-minute retry and the dashboard's 立即下載
+// all run in one FreeRTOS task. On the loop task the two TLS handshakes (github.com, then the CDN
+// redirect) stalled every DNS answer for ~2 s, and so did reading the whole 1.2 MB file again to
+// check it and to rebuild the 4096-entry flash index (measured 2026-12-05: ~2 s at the start and
+// ~2 s at the end of each download). The task downloads into /blocklist.new beside the live list,
+// checks it and collects the new index in RAM in the same pass; the loop only renames the file
+// and copies the index, which takes milliseconds. The live list is never touched by the task.
+enum : uint8_t { JOB_SCHEDULED = 0, JOB_RETRY, JOB_MANUAL };
+static volatile bool jobDownloading = false;   // the task is past the .ver check, downloading
+static volatile bool jobDownloaded = false;    // this job attempted a full download
+static String verUrl;                          // set by the loop before the task starts
+static uint8_t jobKind = JOB_SCHEDULED;
+static bool jobAllowFull = false;              // may a URL without .ver be downloaded now?
+static String jobWhy;                          // written by the task, read once verState is final
+static uint32_t jobHash = 0;
+static uint8_t* jobIndex = nullptr;            // malloc'd new flash index (null: rebuild it)
+static bool jobIndexOk = false;
+static uint32_t lastFullFetchMs = 0;           // last full download attempt
+
+static uint8_t downloadInTask(const String& url) {
+  jobDownloaded = true; jobDownloading = true;
+  WiFiClientSecure cs; cs.setInsecure(); cs.setHandshakeTimeout(15);
+  WiFiClient cl;
+  HTTPClient http; http.setTimeout(20000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);  // GitHub release -> CDN redirect
+  if (!(url.startsWith("https") ? http.begin(cs, url) : http.begin(cl, url))) { jobWhy = "無法連線"; return VER_FAILED; }
+  const int code = http.GET();
+  if (code != HTTP_CODE_OK) { http.end(); jobWhy = "下載失敗（HTTP " + String(code) + "）"; return VER_FAILED; }
+  const int len = http.getSize();
+  LittleFS.remove("/blocklist.new");
+  const size_t need = len > 0 ? (size_t)len : (size_t)numHashes * HASH_BYTES;
+  if (!need || fsFree() <= need + 16384) { http.end(); return VER_NOROOM; }   // same slack as beginBlocklistSwap()
+  File f = LittleFS.open("/blocklist.new", "w");
+  if (!f) { http.end(); jobWhy = "無法寫入儲存空間"; return VER_FAILED; }
+  static uint8_t b[1024];                // task-only buffers (the loop's paths have their own)
+  WiFiClient* stream = http.getStreamPtr(); size_t total = 0; uint32_t idle = millis();
+  bool writeErr = false, timedOut = false;
+  while (http.connected() && (len < 0 || (int)total < len)) {
+    const size_t avail = stream->available();
+    if (avail) {
+      const int n = stream->readBytes(b, avail > sizeof(b) ? sizeof(b) : avail);
+      if (n > 0) {
+        if (f.write(b, n) != (size_t)n) { writeErr = true; break; }
+        total += n; idle = millis();
+      }
+    } else {
+      if (millis() - idle > 15000) { timedOut = true; break; }
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+  }
+  f.close(); http.end();                 // TLS memory is back before the index buffer is taken
+  if (writeErr || timedOut) {
+    LittleFS.remove("/blocklist.new");
+    jobWhy = writeErr ? "儲存空間不足（已寫入 " + String((unsigned)total) + " B）"
+                      : "下載逾時中斷（" + String((unsigned)total) + " B）";
+    return VER_FAILED;
+  }
+  jobIndex = (uint8_t*)malloc(sizeof(blIndex));   // 20 KB; null -> the loop rebuilds the index
+  static uint8_t vb[HASH_BYTES * 100];
+  if (!checkListFile("/blocklist.new", len > 0 ? (size_t)len : total, jobWhy, jobHash, vb, sizeof(vb),
+                     false, jobIndex, &jobIndexOk)) {
+    free(jobIndex); jobIndex = nullptr;
+    LittleFS.remove("/blocklist.new");
+    return VER_FAILED;
+  }
+  return VER_READY;
+}
+
+static void listTask(void*) {
+  uint8_t st = jobKind != JOB_SCHEDULED ? VER_CHANGED : remoteListCheck(verUrl, true);
+  if (st == VER_CHANGED || (st == VER_NONE && jobAllowFull)) st = downloadInTask(verUrl);
+  Serial.printf("[remote] job done: state %u, task stack left %u B\n", st, (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  jobDownloading = false;
+  verState = st;                         // last: the loop reads the results only after this
+  vTaskDelete(nullptr);
+}
+
+static bool startListJob(const String& url, uint8_t kind) {
+  if (verState != VER_IDLE) return false;  // a job is still running or not yet handled
   // TLS needs ~45 KB in total (largest piece ~17 KB) + 12 KB task stack, all returned when the
   // task ends. Normal: ~78 KB free, largest block ~25 KB (measured 2026-12-05; full downloads
-  // work there). Short of that (a flood is going on) skip this check; the next one comes soon.
+  // work there). Short of that (a flood is going on) skip; the next check comes soon.
   if (ESP.getFreeHeap() < 50000 || ESP.getMaxAllocHeap() < 20000) {
     Serial.printf("[remote] check skipped, heap %u / block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    return;
+    return false;
   }
   verUrl = url; verUrl.trim();
+  if (!verUrl.length()) { updateStatus = "尚未設定網址"; return false; }
+  const uint32_t now = millis();
+  jobKind = kind;
+  jobAllowFull = updateAtMin >= 0 || !lastFullFetchMs || now - lastFullFetchMs >= updateIntervalH * 3600000UL;
+  jobDownloaded = false; jobDownloading = false; jobWhy = ""; jobIndexOk = false;
+  if (jobIndex) { free(jobIndex); jobIndex = nullptr; }
   verState = VER_BUSY;
-  if (xTaskCreate(verTask, "listver", 12288, nullptr, 1, nullptr) != pdPASS) verState = VER_IDLE;
+  if (xTaskCreate(listTask, "listjob", 12288, nullptr, 1, nullptr) != pdPASS) { verState = VER_IDLE; return false; }
+  return true;
 }
+static void scheduledFetch(const String& url) { startListJob(url, JOB_SCHEDULED); }
+
+// Loop: /blocklist.new -> live list. Rename + copy the index the task collected: milliseconds.
+static void installDownloadedList() {
+  if (blocklist) blocklist.close();
+  LittleFS.remove(BLOCKLIST_PATH);
+  LittleFS.rename("/blocklist.new", BLOCKLIST_PATH);
+  noteListUpdate(jobHash);
+  cacheFlush();                          // new list: earlier "allowed" answers may now be cloaked trackers
+  blocklist = LittleFS.open(BLOCKLIST_PATH, "r");
+  tuneBlocklistFile();
+  numHashes = blocklist ? blocklist.size() / HASH_BYTES : 0;
+  bool ok = jobIndex && jobIndexOk && numHashes;
+  if (ok) {
+    memcpy(blIndex, jobIndex, sizeof(blIndex));
+    memset(cacheValid, 0, sizeof(cacheValid));
+    // spot check against the file (a few seeks): any mismatch -> rebuild the classic way
+    uint8_t e[HASH_BYTES];
+    for (int i = 0; ok && i <= INDEX_ENTRIES; i += INDEX_ENTRIES / 8) {
+      const int k = i ? i - 1 : 0;       // 9 entries: 0, 511, 1023, ... and the last one
+      const uint32_t pos = (uint32_t)((uint64_t)k * (numHashes - 1) / (INDEX_ENTRIES - 1));
+      blocklist.seek(pos * HASH_BYTES);
+      ok = blocklist.read(e, HASH_BYTES) == HASH_BYTES && !memcmp(e, blIndex[k], HASH_BYTES);
+    }
+    if (!ok) Serial.println("[remote] collected index did not match the file; rebuilding");
+  }
+  if (!ok) buildFlashIndex();
+  if (jobIndex) { free(jobIndex); jobIndex = nullptr; }
+}
+
 // A scheduled download that fails (e.g. it ran while the cloud was replacing the release asset,
 // which briefly 404s) is retried once 5 minutes later instead of waiting for the next slot.
 static uint32_t fetchRetryAt = 0;
-static void pollScheduledFetch() {         // loop: act on a finished background check
+static void pollScheduledFetch() {         // loop: act on a finished background job
   if (fetchRetryAt && (int32_t)(millis() - fetchRetryAt) >= 0 && verState == VER_IDLE) {
     fetchRetryAt = 0;
     Serial.println("[remote] retrying the failed scheduled download");
-    if (!fetchBlocklist(updateUrl)) Serial.println("[remote] retry failed; next scheduled check");
+    if (!startListJob(updateUrl, JOB_RETRY)) Serial.println("[remote] retry could not start; next scheduled check");
     return;
   }
+  static bool toldDownloading = false;
   const uint8_t st = verState;
-  if (st == VER_BUSY || st == VER_IDLE) return;
-  verState = VER_IDLE;
-  if (st == VER_ERROR) { Serial.println("[remote] .ver check failed; next check"); return; }
-  if (st == VER_NONE) {                    // no .ver at this URL: full download, at most every N hours
-    const uint32_t now = millis();
-    if (updateAtMin < 0 && lastFullFetchMs && now - lastFullFetchMs < updateIntervalH * 3600000UL) return;
-    lastFullFetchMs = now; fetchBlocklist(updateUrl);
+  if (st == VER_BUSY) {
+    if (jobDownloading && !toldDownloading) { toldDownloading = true; updateStatus = "背景下載新清單中…"; }
     return;
   }
-  if (st == VER_SAME) {
-    listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
-    updateStatus = "已是最新：" + String(numHashes) + " 個網域";
-    Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
-  } else {                                 // VER_CHANGED
-    lastFullFetchMs = millis();
-    if (!fetchBlocklist(updateUrl)) {      // changed (or .ver unreadable): full download
-      fetchRetryAt = millis() + 300000UL;
-      if (!fetchRetryAt) fetchRetryAt = 1; // 0 means no retry pending
+  if (st == VER_IDLE) return;
+  toldDownloading = false;
+  if (jobDownloaded) lastFullFetchMs = millis();
+  const uint8_t kind = jobKind;
+  verState = VER_IDLE;                     // results below were all written before verState
+  switch (st) {
+    case VER_ERROR: Serial.println("[remote] .ver check failed; next check"); break;
+    case VER_NONE:  Serial.println("[remote] no .ver at this URL; full download not due yet"); break;
+    case VER_SAME:
+      listCheckedAt = clockValid() ? time(nullptr) : 0; saveListInfo();
+      updateStatus = "已是最新：" + String(numHashes) + " 個網域";
+      Serial.printf("[remote] unchanged (%08lx)\n", (unsigned long)listHash);
+      break;
+    case VER_READY: {
+      const uint32_t t0 = millis();
+      installDownloadedList();
+      updateStatus = "成功：" + String(numHashes) + " 個網域";
+      Serial.printf("[remote] %s (swap %lu ms)\n", updateStatus.c_str(), (unsigned long)(millis() - t0));
+      break;
     }
+    case VER_NOROOM:                       // no space for two copies: the old inline way
+      Serial.println("[remote] no room for a second copy; downloading inline");
+      if (!fetchBlocklist(verUrl) && kind == JOB_SCHEDULED) fetchRetryAt = (millis() + 300000UL) | 1;
+      break;
+    default:                               // VER_FAILED: the live list was never touched
+      updateStatus = jobWhy + "（保留目前清單）";
+      Serial.printf("[remote] %s\n", updateStatus.c_str());
+      if (kind == JOB_SCHEDULED) fetchRetryAt = (millis() + 300000UL) | 1;   // 0 = no retry pending
+      break;
   }
 }
 
@@ -2341,7 +2482,12 @@ void setup() {
     prefs.begin("wifi", false); prefs.clear(); prefs.end(); delay(500); ESP.restart(); });
   web.on("/upload", HTTP_POST, handleUploadDone, handleUpload);      // blocklist OTA (auth inside handleUpload)
   web.on("/update", HTTP_POST, handleFwUpdateDone, handleFwUpload);  // firmware OTA (auth inside handleFwUpload)
-  web.on("/fetchnow", []() { if (!requireAuth()) return; fetchBlocklist(updateUrl); web.send(200, TXT, updateStatus); });
+  web.on("/fetchnow", []() {             // starts a background download; the result shows in upstat
+    if (!requireAuth()) return;
+    if (!updateUrl.length()) { web.send(200, TXT, "尚未設定網址"); return; }
+    if (startListJob(updateUrl, JOB_MANUAL)) { updateStatus = "背景下載中…"; web.send(200, TXT, "已開始在背景下載，約 30 秒後完成（DNS 照常運作）"); }
+    else web.send(200, TXT, verState != VER_IDLE ? "正在檢查或下載中，請稍候再看結果" : "記憶體不足，請稍後再試");
+  });
   web.on("/setupdate", []() {
     if (!requireAuth()) return;
     if (web.hasArg("u")) {
