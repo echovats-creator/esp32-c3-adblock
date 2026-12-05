@@ -15,6 +15,8 @@ on:
     # slots per hour so one dropped run is covered by the next; a run with an unchanged list
     # publishes nothing. The device checks the published .ver every 15 minutes.
     - cron: "7,37 * * * *"
+    # TEMPORARY test (2026-12-05): one run at 19:50 Taiwan time = 11:50 UTC. Remove after the test.
+    - cron: "50 11 * * *"
   workflow_dispatch:
 
 concurrency:
