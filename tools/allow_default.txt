@@ -23,3 +23,30 @@
 @@||iij.jp^
 @@||moph.go.th^
 @@||eth.link^
+
+! Douyin (抖音) live streaming, checked 2026-12-05 after live streams stuttered. Hagezi Pro blocks
+! Douyin's own API and network-config hosts, not only its trackers, and the DoH list's
+! opencdn.jomodns.com is also the CNAME target of the live-stream CDN (pull-tsl-*.douyincdn.com),
+! so the CNAME check blocked the stream itself. Only the hosts the app needs are listed; its
+! log / applog / mon / analytics / abtest / pangolin (ad network) hosts stay blocked.
+@@||opencdn.jomodns.com^
+! main app API, live room data, comments / gifts long connection, live-room resources
+@@||aweme.snssdk.com^
+@@||i.snssdk.com^
+@@||is.snssdk.com^
+@@||ic.snssdk.com^
+@@||toutiao-frontier.snssdk.com^
+@@||gecko.snssdk.com^
+! network configuration (which servers / CDNs to use); blocked = slow fallbacks
+@@||tnc3-aliec2.snssdk.com^
+@@||tnc3-alisc1.snssdk.com^
+@@||tnc3-bjlgy.snssdk.com^
+@@||tnc3-aliec2.bytedance.com^
+@@||tnc3-alisc1.bytedance.com^
+@@||tnc3-bjlgy.bytedance.com^
+@@||tnc0-aliec2.zijieapi.com^
+@@||tnc0-alisc1.zijieapi.com^
+@@||tnc0-bjlgy.zijieapi.com^
+@@||tnc3-aliec2.zijieapi.com^
+@@||tnc3-alisc1.zijieapi.com^
+@@||tnc3-bjlgy.zijieapi.com^
