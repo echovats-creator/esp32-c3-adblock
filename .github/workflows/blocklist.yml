@@ -9,9 +9,9 @@ name: blocklist
 # blocklist.bin, the hash the firmware computes) lets the device skip unchanged downloads.
 on:
   schedule:
-    # Hourly. GitHub may delay a scheduled run (~5 min in a test) or drop one (2026-12-05);
-    # the next hour simply catches up. Minute 23 avoids the top-of-hour rush.
-    - cron: "23 * * * *"
+    # On the hour. GitHub may delay a scheduled run (~5 min in a test, more at the top of the
+    # hour) or drop one (2026-12-05); the next hour catches up. The device checks at :30.
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -56,28 +56,50 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
           echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-      - name: Cache the popular-site lists for the day
-        if: steps.diff.outputs.changed == 'true'
-        uses: actions/cache@v4
+      # Popular-site lists for the false-positive guard: downloaded every hour; when a download
+      # fails, the last good copy (cache) is used, so one failed download never blocks a release.
+      - name: Restore the last good popular-site lists
+        uses: actions/cache/restore@v4
         with:
           path: |
             tranco.zip
             crux-tw.csv.gz
-          key: popular-${{ steps.diff.outputs.day }}
-      - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
-        if: steps.diff.outputs.changed == 'true'
+          key: popular-${{ github.run_id }}
+          restore-keys: popular-
+      - name: Download the popular-site lists
+        id: popular
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # downloaded once a day (cached), not 24 times
-          [ -s tranco.zip ] || curl -sSL --retry 3 -o tranco.zip https://tranco-list.eu/top-1m.csv.zip
-          unzip -o -q tranco.zip
-          if [ ! -s crux-tw.csv.gz ]; then
-            # Chrome UX Report, Taiwan: the sites Chrome users in Taiwan open most (monthly)
-            tw=$(gh api repos/zakird/crux-top-lists/contents/data/country/tw --jq '[.[].name] | sort | last')
-            curl -sSL --retry 3 -o crux-tw.csv.gz "https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/country/tw/$tw"
-            echo "Taiwan list: $tw"
+          fresh=false
+          if curl -sSL --retry 3 --max-time 120 -o tranco.new.zip https://tranco-list.eu/top-1m.csv.zip              && unzip -tqq tranco.new.zip && [ "$(stat -c%s tranco.new.zip)" -gt 1000000 ]; then
+            mv tranco.new.zip tranco.zip; fresh=true; echo "Tranco: downloaded"
+          else
+            echo "::warning::Tranco download failed; using the last good copy"
           fi
+          # Chrome UX Report, Taiwan: the sites Chrome users in Taiwan open most (monthly)
+          tw=$(gh api repos/zakird/crux-top-lists/contents/data/country/tw --jq '[.[].name] | sort | last' || true)
+          if [ -n "$tw" ] && curl -sSL --retry 3 --max-time 120 -o crux-tw.new.gz                "https://raw.githubusercontent.com/zakird/crux-top-lists/main/data/country/tw/$tw"              && gzip -tq crux-tw.new.gz && [ "$(zcat crux-tw.new.gz | wc -l)" -gt 10000 ]; then
+            mv crux-tw.new.gz crux-tw.csv.gz; fresh=true; echo "Taiwan list: $tw downloaded"
+          else
+            echo "::warning::CrUX Taiwan download failed; using the last good copy"
+          fi
+          ls -l tranco.zip crux-tw.csv.gz 2>/dev/null || true
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+      - name: Save the popular-site lists as the last good copy
+        if: steps.popular.outputs.fresh == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            tranco.zip
+            crux-tw.csv.gz
+          key: popular-${{ github.run_id }}
+      - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          # no copy at all (neither downloaded nor cached) -> fail: never publish unchecked
+          test -s tranco.zip && test -s crux-tw.csv.gz
+          unzip -o -q tranco.zip
           if [ -s previous.bin ]; then
             python3 tools/fp_guard.py blocklist.bin top-1m.csv previous.bin --crux crux-tw.csv.gz | tee guard.log
           else

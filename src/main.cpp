@@ -125,6 +125,7 @@ static const uint32_t STALE_SERVE_TTL_S = 30;
 #define LOW_HEAP_FLOOD_BYTES 6144     // "really exhausted" floor (see watchHealth)
 #endif
 #endif
+static const int FETCH_AT_MINUTE = 30;   // interval mode: check at hh:30, after the on-the-hour cloud build
 static const uint32_t MAX_UPDATE_INTERVAL_H = 720;   // 30 days; keeps h * 3600000 inside uint32
 static const long     MAX_PAUSE_S           = 86400; // 1 day
 
@@ -2407,7 +2408,14 @@ void loop() {
       const int mins = t.tm_hour * 60 + t.tm_min;
       if (fetchDay == -1) fetchDay = mins >= updateAtMin ? t.tm_yday : -2;
       if (t.tm_yday != fetchDay && mins >= updateAtMin) { fetchDay = t.tm_yday; lastCheckMs = now; fetchBlocklist(updateUrl, true); }
-    } else {                               // no daily time, or no clock yet: every updateIntervalH hours
+    } else if (clockOk && getLocalTime(&t, 0)) {
+      // Every updateIntervalH hours at hh:30 (the cloud builds on the hour; GitHub runs late a
+      // few minutes). Booting after this period's slot waits for the next one.
+      static long lastSlot = -1;
+      const long slot = (long)(time(nullptr) / 3600) / (long)updateIntervalH;
+      if (lastSlot == -1) lastSlot = t.tm_min >= FETCH_AT_MINUTE ? slot : -2;
+      if (slot != lastSlot && t.tm_min >= FETCH_AT_MINUTE) { lastSlot = slot; lastCheckMs = now; fetchBlocklist(updateUrl, true); }
+    } else {                               // no clock yet: every updateIntervalH hours since boot
       if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
       else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl, true); }
     }
