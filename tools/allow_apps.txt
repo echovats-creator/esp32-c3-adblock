@@ -47,3 +47,10 @@ pglstatp-toutiao.com
 csjplatform.com
 ctobsnssdk.com
 tobsnssdk.com
+
+# Stripchat (user decision, 2026-12-05): site, static files, video CDN
+stripchat.com
+strpst.com
+doppiocdn.com
+doppiocdn.net
+doppiocdn.org
