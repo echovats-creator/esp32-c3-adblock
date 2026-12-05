@@ -1,0 +1,49 @@
+# Apps that must never be blocked (user decision, 2026-12-05): Douyin 抖音 (China) and
+# Hongguo 紅果短劇 (ByteDance's free short-drama app, ad-supported through ByteDance's own ad
+# network Pangle / 穿山甲). One registrable domain per line: the build removes the domain AND
+# every name under it, which plain @@ rules in allow_default.txt do not do.
+# The device also needs these as dashboard allowlist entries so its CNAME check skips them
+# (their CDN aliases such as opencdn.jomodns.com are on the DoH list).
+# Side effect: ByteDance tracking and Pangle ads are no longer blocked, in these two apps and in
+# any other app that uses Pangle for ads.
+
+# Douyin
+douyin.com
+douyincdn.com
+douyinpic.com
+douyinvod.com
+douyinstatic.com
+douyinliving.com
+iesdouyin.com
+amemv.com
+# ByteDance app platform shared by Douyin and Hongguo (API, config, logging, images, static files)
+snssdk.com
+isnssdk.com
+zijieapi.com
+zijieimg.com
+bytedance.com
+bytedance.net
+byteimg.com
+ibyteimg.com
+ibytedtos.com
+bytecdn.cn
+bytegecko.com
+bytegoofy.com
+bytetos.com
+bytednsdoc.com
+bytescm.com
+byted-static.com
+pstatp.com
+ipstatp.com
+volccdn.com
+volces.com
+# Douyin shop (live-stream shopping)
+jinritemai.com
+ecombdimg.com
+# Pangle / 穿山甲: Hongguo's ads (watching them unlocks episodes)
+pangolin-sdk-toutiao.com
+pangolin-sdk-toutiao-b.com
+pglstatp-toutiao.com
+csjplatform.com
+ctobsnssdk.com
+tobsnssdk.com

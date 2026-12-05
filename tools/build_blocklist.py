@@ -58,6 +58,30 @@ DEFAULT_SOURCES = [
     os.path.join(HERE, 'allow_default.txt'),     # @@ rules: email/link redirectors
 ]
 
+# Apps the user never wants blocked: every list entry equal to or under these domains is dropped.
+APP_ALLOW = os.path.join(HERE, 'allow_apps.txt')
+
+def load_app_roots(path):
+    roots = set()
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#', 1)[0].strip().lower()
+            if line:
+                if not VALID_HOST.match(line):
+                    raise ValueError(f'{path}: not a domain: {line!r}')
+                roots.add(line)
+    return roots
+
+def under_roots(name, roots):
+    """True if name is one of roots or a subdomain of one"""
+    while True:
+        if name in roots:
+            return True
+        dot = name.find('.')
+        if dot < 0:
+            return False
+        name = name[dot + 1:]
+
 # (source, regex): only names matching the regex are taken from the source.
 # Label tokens that only ad serving uses. Deliberately NOT a bare "ad" label (Active Directory
 # hosts like ad.<university>.edu.tw, the .ad.jp network SLD) and not "banner"/"vast"
@@ -227,6 +251,12 @@ def main():
     if allow:
         before = len(domains); domains -= allow
         print(f'allowlisted      : {before - len(domains):,} removed ({len(allow):,} @@ rules)', file=sys.stderr)
+
+    if defaults and os.path.exists(APP_ALLOW):
+        roots = load_app_roots(APP_ALLOW)
+        before = len(domains)
+        domains = {d for d in domains if not under_roots(d, roots)}
+        print(f'app allowlist    : {before - len(domains):,} removed ({len(roots)} apps domains)', file=sys.stderr)
 
     oracle = set()
     for src in oracle_srcs:

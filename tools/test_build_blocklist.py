@@ -121,6 +121,18 @@ class BuildBlocklistTests(unittest.TestCase):
     def test_allowing_bare_domain_also_removes_its_www_form(self):
         self.assertEqual(self.build('0.0.0.0 www.site.com keep.net\n@@||site.com^\n'), {fnv(b'keep.net')})
 
+    def test_app_allowlist_removes_whole_subtree(self):
+        import build_blocklist as bb
+        roots = bb.load_app_roots(pathlib.Path(__file__).parent / 'allow_apps.txt')
+        self.assertIn('douyin.com', roots)
+        self.assertIn('snssdk.com', roots)
+        self.assertTrue(bb.under_roots('applog.snssdk.com', roots))
+        self.assertTrue(bb.under_roots('pull-tsl-q13.douyincdn.com', roots))
+        self.assertTrue(bb.under_roots('snssdk.com', roots))
+        self.assertFalse(bb.under_roots('isnssdk.com.evil.net', roots))
+        self.assertFalse(bb.under_roots('notdouyin.com', roots))
+        self.assertFalse(bb.under_roots('doubleclick.net', roots))
+
     def test_bundled_extra_and_allow_files_parse(self):
         import build_blocklist as bb
         here = pathlib.Path(__file__).parent
