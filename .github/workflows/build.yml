@@ -37,3 +37,12 @@ jobs:
           printf '||ads.example.com^\n@@||ok.example.org^\n||ok.example.org^\n0.0.0.0 hosts.example.com\nplain.example.com\n/^regex$/\n' > t.txt
           python3 tools/build_blocklist.py t.bin t.txt
           test "$(stat -c%s t.bin)" -eq 15   # 3 entries x 5 bytes
+
+  cloud-scripts-and-doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apps Script timer (tools/gas_dispatch.gs) against mocked Google services and GitHub API
+        run: node tools/test_gas_dispatch.js
+      - name: Code appendix of the handover doc matches the files (fix with python tools/sync_doc_code.py)
+        run: python3 tools/sync_doc_code.py --check

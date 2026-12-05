@@ -1,5 +1,7 @@
 # esp32-c3-adblock
 
+> **中文說明與交接文件：[架構與測試紀錄.md](架構與測試紀錄.md)**。接手維護請先看第 0 節「接手的人先看這裡」：權限、開發環境、要改什麼改哪裡、規則，以及雲端執行中的程式碼全文（第 12 節）。
+
 [日本語 README](README_JP.md)
 
 A **Pi-hole-style DNS ad-blocker** that runs on a **$2 ESP32-C3** — *no PSRAM required*.
