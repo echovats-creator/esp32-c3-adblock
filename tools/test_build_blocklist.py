@@ -156,6 +156,29 @@ class BuildBlocklistTests(unittest.TestCase):
         self.assertEqual(block, set())
         self.assertIn('awstrack.me', allow)
 
+    def test_size_budget_trims_only_rare_single_source_names(self):
+        from build_blocklist import trim_to_budget
+        trimmable = {'rare1.example', 'rare2.example', 'rare3.example', 'shared.example',
+                     'parent.example', 'ads.popular.example', 'popular-root.example', 'a.b.deep.example'}
+        keep = {'shared.example', 'x.parent.example', 'hagezi-only.example'}
+        popular = {'popular.example', 'cdn.popular-root.example'}
+        domains = (trimmable | keep) - {'x.parent.example'}   # x.parent.example was pruned under parent.example
+        budget = len(domains) - 2
+        dropped = trim_to_budget(domains, trimmable, keep, popular, budget)
+        self.assertEqual(len(dropped), 2)
+        self.assertEqual(len(domains), budget)
+        # never: names another source has, parents of another source's names, popular sites,
+        # names under a popular site, parents of a popular name
+        for d in ('shared.example', 'parent.example', 'hagezi-only.example', 'ads.popular.example',
+                  'popular-root.example'):
+            self.assertIn(d, domains)
+        self.assertTrue(set(dropped) <= {'rare1.example', 'rare2.example', 'rare3.example', 'a.b.deep.example'})
+        # same input -> same choice
+        domains2 = (trimmable | keep) - {'x.parent.example'}
+        self.assertEqual(sorted(dropped), sorted(trim_to_budget(domains2, trimmable, keep, popular, budget)))
+        # under budget: nothing happens
+        self.assertEqual(trim_to_budget(set(domains), trimmable, keep, popular, len(domains)), [])
+
     def test_ad_token_filter(self):
         import build_blocklist as bb
         take = ['ssp.disqus.com', 'ads.brave.com', 'prebid-server.com', 'rtb.linkedin.com', 'pagead46.l.doubleclick.net']

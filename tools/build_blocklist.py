@@ -7,6 +7,7 @@ HASH_BYTES MUST match the firmware (src/main.cpp). 5 bytes (40-bit) keeps
 ~0 collisions up to ~500k domains while fitting half a million in <3 MB.
 
 Usage: build_blocklist.py [out.bin] [src ...] [--allow-missing] [--no-oracle] [--oracle SRC]...
+                         [--popular tranco.zip] [--max-entries N]
   src = local file or URL. With none given, builds the default family set:
     StevenBlack base + Hagezi Pro                      (ads, trackers, malware, scams)
     + the ad-only part of Hagezi Pro++                 (names with ads/adserver/ssp/rtb/... labels)
@@ -57,6 +58,45 @@ DEFAULT_SOURCES = [
     os.path.join(HERE, 'extra_niche.txt'),       # popunder / ad hosts seen on niche adult & piracy sites
     os.path.join(HERE, 'allow_default.txt'),     # @@ rules: email/link redirectors
 ]
+
+# Size budget. The device keeps the live list while it downloads the next one, so two copies plus
+# the 20 KB index file must fit its 2.44 MB LittleFS: measured 2026-12-05, live list + free space =
+# ~2,541,700 B -> at most ~250,000 entries per copy. Upstream lists keep growing (254,620 entries on
+# 2026-12-05 broke the old 1,270,000 B cap), so a default build that comes out larger is trimmed:
+# only StevenBlack names that no other source has, that no other source's names sit under, and that
+# are not (under) a Tranco top-1M site are dropped -- rarely seen and often long-dead names. The
+# popular ones StevenBlack alone blocks (doubleclick.net, googletagmanager.com ...) always stay.
+MAX_ENTRIES = 249_000
+TRIMMABLE_SOURCE = 0                     # index in DEFAULT_SOURCES: StevenBlack
+
+def read_popular(path):
+    """Tranco top-1M (.zip or .csv, 'rank,domain' lines) -> set of names"""
+    import zipfile
+    if path.endswith('.zip'):
+        with zipfile.ZipFile(path) as z:
+            text = z.read(z.namelist()[0]).decode('utf-8', 'ignore')
+    else:
+        with open(path, encoding='utf-8', errors='ignore') as f:
+            text = f.read()
+    return {line.split(',', 1)[1].strip().lower() for line in text.splitlines() if ',' in line}
+
+def trim_to_budget(domains, trimmable, keep, popular, budget):
+    """Drop names from `domains` until it has at most `budget` entries, choosing only names that
+    came from the trimmable source alone (not in `keep`), that have no `keep` name under them
+    (dropping such a parent would unblock those), and that are not a popular site, under one,
+    or above one. Stable choice (by hash), so the same names go every run. Returns the dropped."""
+    over = len(domains) - budget
+    if over <= 0:
+        return []
+    above_keep = {p for k in keep for p in list(parents(k))[1:]}
+    above_pop = {p for k in popular for p in list(parents(k))[1:]}
+    cand = [d for d in domains
+            if d in trimmable and d not in keep and d not in above_keep
+            and d not in above_pop and not covered(d, popular)]
+    cand.sort(key=lambda d: fnv(d.encode()))
+    drop = cand[:over]
+    domains.difference_update(drop)
+    return drop
 
 # Apps the user never wants blocked: every list entry equal to or under these domains is dropped.
 APP_ALLOW = os.path.join(HERE, 'allow_apps.txt')
@@ -219,10 +259,15 @@ def main():
     ALLOW_MISSING = '--allow-missing' in argv
     no_oracle = '--no-oracle' in argv
     oracle_srcs, args, i = [], [], 0
+    popular_path, max_entries = None, None
     while i < len(argv):
         a = argv[i]
         if a == '--oracle' and i + 1 < len(argv):
             oracle_srcs.append(argv[i + 1]); i += 2; continue
+        if a == '--popular' and i + 1 < len(argv):
+            popular_path = argv[i + 1]; i += 2; continue
+        if a == '--max-entries' and i + 1 < len(argv):
+            max_entries = int(argv[i + 1]); i += 2; continue
         if a not in ('--allow-missing', '--no-oracle'):
             args.append(a)
         i += 1
@@ -232,19 +277,23 @@ def main():
     filtered = FILTERED_SOURCES if defaults else []
     if not oracle_srcs and defaults and not no_oracle:
         oracle_srcs = ORACLE_SOURCES
+    if max_entries is None and defaults:
+        max_entries = MAX_ENTRIES
 
     domains, allow = set(), set()
+    trimmable, keep = set(), set()                   # for the size budget (defaults only)
     skipped = 0
-    for src in sources:
+    for k, src in enumerate(sources):
         r = load(src)
         if r is None: continue
         domains |= r[0]; allow |= r[1]; skipped += r[2]
+        (trimmable if defaults and k == TRIMMABLE_SOURCE else keep).update(r[0])
     for src, rx in filtered:
         r = load(src)
         if r is None: continue
         take = {d for d in r[0] if rx.search(d) and not d.endswith(AD_TOKEN_EXCLUDE)}
         print(f'filtered source  : {len(take):,} ad-serving names from {src.rsplit("/", 1)[-1]}', file=sys.stderr)
-        domains |= take
+        domains |= take; keep |= take
 
     # an allowed bare name also covers its www. form (the firmware treats them alike)
     allow |= {'www.' + a for a in allow if not a.startswith('www.')}
@@ -272,6 +321,17 @@ def main():
         print(f'pruned subdomains: {pruned:,} (already covered by a blocked parent domain)', file=sys.stderr)
     if skipped:
         print(f'skipped rules    : {skipped:,} (adblock syntax that a DNS hash list cannot express)', file=sys.stderr)
+
+    if max_entries and len(domains) > max_entries:
+        if popular_path and os.path.exists(popular_path):
+            popular = read_popular(popular_path)
+            before = len(domains)
+            dropped = trim_to_budget(domains, trimmable, keep, popular, max_entries)
+            print(f'size budget      : {before:,} > {max_entries:,} entries -> dropped {len(dropped):,} '
+                  f'StevenBlack-only names outside the top 1M', file=sys.stderr)
+        else:
+            print(f'size budget      : {len(domains):,} > {max_entries:,} entries, but no --popular list '
+                  f'to protect popular sites -> not trimmed', file=sys.stderr)
 
     hashes = [fnv(d.encode()) for d in domains]
     uniq = sorted(set(hashes))                       # one entry per distinct hash

@@ -32,35 +32,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build (fails if any source is unreachable)
-        run: python3 tools/build_blocklist.py blocklist.bin 2>&1 | tee build.log
-      - name: Sanity checks
-        run: |
-          size=$(stat -c%s blocklist.bin)
-          echo "size=$size bytes"
-          test $((size % 5)) -eq 0                  # whole 40-bit entries
-          test "$size" -gt 250000                   # >50k entries, catches a silently shrunk list
-          test "$size" -lt 1270000                  # leaves room on the 2.44 MB filesystem to keep the live list while updating
-      - name: Compare with the published list
-        id: diff
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -c "
-          h = 2166136261
-          for b in open('blocklist.bin', 'rb').read(): h = ((h ^ b) * 16777619) & 0xffffffff
-          print('%08x' % h)" > blocklist.ver
-          echo "hash $(cat blocklist.ver)"
-          assets=$(gh release view blocklist --json assets --jq '.assets[].name' 2>/dev/null || true)
-          if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null              && cmp -s blocklist.bin previous.bin && grep -qx blocklist.ver <<< "$assets"; then
-            echo "Same as the published list: nothing to publish."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-      # Popular-site lists for the false-positive guard: downloaded every hour; when a download
-      # fails, the last good copy (cache) is used, so one failed download never blocks a release.
+      # Popular-site lists, used by the build (Tranco protects popular sites when the list has to be
+      # trimmed to the device's size budget) and by the false-positive guard. Downloaded every run;
+      # when a download fails, the last good copy (cache) is used, so one failure never blocks a release.
       - name: Restore the last good popular-site lists
         uses: actions/cache/restore@v4
         with:
@@ -97,6 +71,36 @@ jobs:
             tranco.zip
             crux-tw.csv.gz
           key: popular-${{ github.run_id }}
+      - name: Build (fails if any source is unreachable; trimmed to the device's size budget)
+        run: |
+          set -o pipefail
+          pop=""; [ -s tranco.zip ] && pop="--popular tranco.zip"
+          python3 tools/build_blocklist.py blocklist.bin $pop 2>&1 | tee build.log
+      - name: Sanity checks
+        run: |
+          size=$(stat -c%s blocklist.bin)
+          echo "size=$size bytes"
+          test $((size % 5)) -eq 0                  # whole 40-bit entries
+          test "$size" -gt 250000                   # >50k entries, catches a silently shrunk list
+          test "$size" -le 1250000                  # two copies + the index file must fit the 2.44 MB filesystem (builder trims to 249,000 entries)
+      - name: Compare with the published list
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c "
+          h = 2166136261
+          for b in open('blocklist.bin', 'rb').read(): h = ((h ^ b) * 16777619) & 0xffffffff
+          print('%08x' % h)" > blocklist.ver
+          echo "hash $(cat blocklist.ver)"
+          assets=$(gh release view blocklist --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if gh release download blocklist -p blocklist.bin -O previous.bin 2>/dev/null              && cmp -s blocklist.bin previous.bin && grep -qx blocklist.ver <<< "$assets"; then
+            echo "Same as the published list: nothing to publish."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: False-positive guard (vs the published list, on global + Taiwan popular sites)
         if: steps.diff.outputs.changed == 'true'
         run: |
