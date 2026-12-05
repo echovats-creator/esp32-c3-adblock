@@ -9,9 +9,12 @@ name: blocklist
 # blocklist.bin, the hash the firmware computes) lets the device skip unchanged downloads.
 on:
   schedule:
-    # On the hour. GitHub may delay a scheduled run (~5 min in a test, more at the top of the
-    # hour) or drop one (2026-12-05); the next hour catches up. The device checks at :30.
-    - cron: "0 * * * *"
+    # Twice an hour, off the top of the hour. "0 * * * *" (on the hour) never fired once in
+    # 4.5 hours on 2026-12-05 (03:00-06:00 UTC all dropped): GitHub drops scheduled runs when it
+    # is busy, worst at the start of each hour. An off-hour test ran ~5 min late but ran. Two
+    # slots per hour so one dropped run is covered by the next; a run with an unchanged list
+    # publishes nothing. The device checks the published .ver every 15 minutes.
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 concurrency:
