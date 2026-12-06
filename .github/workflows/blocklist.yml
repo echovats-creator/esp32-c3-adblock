@@ -7,7 +7,14 @@ name: blocklist
 # suddenly blocks many popular sites: the device then keeps the list it has.
 # A build identical to the published list publishes nothing. blocklist.ver (FNV-1a of
 # blocklist.bin, the hash the firmware computes) lets the device skip unchanged downloads.
+# Cloud settings: cloud_settings.txt is checked (tools/build_settings.py) and published as
+# settings.txt; manifest.txt holds the hashes of the list and the settings the release holds, and
+# firmware from 2026-12-06 on reads it instead of blocklist.ver (older firmware keeps reading .ver).
+# A push that changes cloud_settings.txt runs this at once, so the devices have it within ~20 min.
 on:
+  push:
+    branches: [main]
+    paths: ["cloud_settings.txt", "tools/build_settings.py"]
   schedule:
     # Twice an hour, off the top of the hour. "0 * * * *" (on the hour) never fired once in
     # 4.5 hours on 2026-12-05 (03:00-06:00 UTC all dropped): GitHub drops scheduled runs when it
@@ -38,6 +45,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # First, so that a list build that fails (a source down) never holds back a settings change.
+      # Invalid settings are not published (the devices keep the last good ones); the last step then
+      # fails the run, which makes GitHub mail the owner.
+      - name: Check the cloud settings
+        id: settings
+        run: |
+          if python3 tools/build_settings.py cloud_settings.txt settings.txt; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error file=cloud_settings.txt::cloud_settings.txt 有錯（見這個步驟的訊息），雲端設定這次不發布，裝置繼續用上一份"
+          fi
+      - name: Publish the cloud settings if they changed
+        if: steps.settings.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view blocklist >/dev/null 2>&1 || { echo "No release yet: the settings go out with the next run"; exit 0; }
+          rm -f published-settings.txt
+          gh release download blocklist -p settings.txt -O published-settings.txt 2>/dev/null || true
+          if cmp -s settings.txt published-settings.txt; then
+            echo "Cloud settings unchanged ($(python3 tools/build_settings.py --hash settings.txt))"
+          else
+            gh release upload blocklist settings.txt --clobber
+            echo "Published cloud settings $(python3 tools/build_settings.py --hash settings.txt)"
+          fi
       # Popular-site lists, used by the build (Tranco protects popular sites when the list has to be
       # trimmed to the device's size budget) and by the false-positive guard. Downloaded every run;
       # when a download fails, the last good copy (cache) is used, so one failure never blocks a release.
@@ -152,3 +185,30 @@ jobs:
             git add data/last-build.txt
             git commit -m "Weekly blocklist build marker" && git push || true
           fi
+      - name: Update manifest.txt (what the devices check every 15 minutes)
+        # The hashes of the list and the cloud settings the release holds right now, read back from
+        # the release itself. Runs even when an earlier step failed: a settings change still goes
+        # out on a day the list build fails.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view blocklist >/dev/null 2>&1 || { echo "No release yet"; exit 0; }
+          rm -rf pub && mkdir pub
+          for f in blocklist.ver settings.txt manifest.txt; do
+            gh release download blocklist -p "$f" -D pub 2>/dev/null || true
+          done
+          : > manifest.txt
+          if [ -s pub/blocklist.ver ]; then echo "list=$(tr -d ' \r\n' < pub/blocklist.ver)" >> manifest.txt; fi
+          if [ -s pub/settings.txt ]; then echo "settings=$(python3 tools/build_settings.py --hash pub/settings.txt)" >> manifest.txt; fi
+          cat manifest.txt
+          if cmp -s manifest.txt pub/manifest.txt; then
+            echo "manifest.txt unchanged"
+          else
+            gh release upload blocklist manifest.txt --clobber
+          fi
+      - name: Fail the run if cloud_settings.txt is invalid (GitHub then mails the owner)
+        if: ${{ !cancelled() && steps.settings.outputs.ok == 'false' }}
+        run: |
+          echo "::error::cloud_settings.txt 有錯，雲端設定沒有發布。請看「Check the cloud settings」步驟寫的第幾行錯在哪"
+          exit 1

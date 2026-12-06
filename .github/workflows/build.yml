@@ -31,7 +31,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Unit tests
-        run: cd tools && python3 -m unittest -v test_build_blocklist
+        run: cd tools && python3 -m unittest -v test_build_blocklist test_build_settings
+      - name: The cloud settings in the repository are valid
+        run: python3 tools/build_settings.py cloud_settings.txt settings.txt
       - name: Parse hosts, plain and AdGuard-style input
         run: |
           printf '||ads.example.com^\n@@||ok.example.org^\n||ok.example.org^\n0.0.0.0 hosts.example.com\nplain.example.com\n/^regex$/\n' > t.txt

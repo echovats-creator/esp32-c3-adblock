@@ -223,6 +223,11 @@ String customDom[MAX_CUSTOM]; uint64_t customHash[MAX_CUSTOM]; int numCustom = 0
 #define MAX_ALLOW 200
 #endif
 String allowDom[MAX_ALLOW]; uint64_t allowHash[MAX_ALLOW]; int numAllow = 0;
+// Entries [0, numXLocal) of customDom / allowDom are the device's own (dashboard, /custom.txt,
+// /allow.txt); the rest come from the cloud settings (/cloud.txt, see "cloud settings") and are
+// re-read from there whenever either part changes. Lookups simply scan all numX entries.
+int numCustomLocal = 0, numAllowLocal = 0;
+static void cloudListsLoad(bool flush = true);   // defined with the cloud settings
 
 static const int MAX_BAN = 32;
 uint32_t bannedIP[MAX_BAN]; int numBanned = 0;
@@ -246,6 +251,14 @@ static uint32_t listHash = 0;            // 32-bit FNV-1a of the live list's byt
 static time_t   listChangedAt = 0;       // a download / upload last brought different content
 static time_t   listCheckedAt = 0;       // last successful download / upload
 static uint32_t validatedHash = 0;       // set by validBlocklistFile()   // replies the dashboard shows to the user (zh-Hant)
+// Cloud settings (see "cloud settings"): what the device applied last, kept in /cloud.cfg.
+static uint32_t cloudHash = 0;           // FNV-1a of the applied /cloud.txt, 0 = none yet
+static time_t   cloudAppliedAt = 0;      // when it was applied
+static time_t   cloudCheckedAt = 0;      // last manifest read (RAM only)
+static uint8_t  cloudSecs = 0;           // sections the applied file has (CS_* bits)
+static uint16_t cloudFull = 0;           // cloud custom/allow entries that found no free slot
+static uint16_t cloudBad = 0;            // lines of the applied file the device ignored
+static String   cloudErr;                // last fetch problem ("" = none)
 static bool clockValid();                // true once SNTP has set the clock
 
 // WiFi provisioning (captive portal)
@@ -789,61 +802,69 @@ static String cleanDomain(String d) {
   if (prevDot || labelLen == 0 || labelLen > 63 || d[n - 1] == '-' || !lastLabelHasAlpha) return "";
   return d;
 }
+// Adds d to the device's own part of a list: in front of the cloud entries, which move up a slot.
+static void localInsert(String* dom, uint64_t* hsh, int& n, int& nLocal, const String& d) {
+  for (int j = n; j > nLocal; j--) { dom[j] = std::move(dom[j - 1]); hsh[j] = hsh[j - 1]; }
+  dom[nLocal] = d; hsh[nLocal] = fnv40(d.c_str(), d.length()); nLocal++; n++;
+}
+// Removes d from the device's own part (cloud entries are changed in the cloud). true = removed.
+static bool localRemove(String* dom, uint64_t* hsh, int& n, int& nLocal, String raw) {
+  String d = cleanDomain(raw);
+  if (!d.length()) { raw.trim(); raw.toLowerCase(); d = raw; }
+  for (int i = 0; i < nLocal; i++) if (dom[i] == d) {
+    for (int j = i; j < n - 1; j++) { dom[j] = std::move(dom[j + 1]); hsh[j] = hsh[j + 1]; }
+    nLocal--; n--; return true;
+  }
+  return false;
+}
 static void loadCustom() {
-  numCustom = 0; File f = LittleFS.open("/custom.txt", "r"); if (!f) return;
+  numCustom = numCustomLocal = 0; File f = LittleFS.open("/custom.txt", "r"); if (!f) return;
   while (f.available() && numCustom < MAX_CUSTOM) {
     String l = cleanDomain(f.readStringUntil('\n'));
     if (l.length()) { customDom[numCustom] = l; customHash[numCustom] = fnv40(l.c_str(), l.length()); numCustom++; }
   }
   f.close();
+  numCustomLocal = numCustom;
 }
-static void saveCustom() { File f = LittleFS.open("/custom.txt", "w"); if (!f) return; for (int i = 0; i < numCustom; i++) f.println(customDom[i]); f.close(); }
-// 0 = added, 1 = invalid, 2 = list full, 3 = already listed
+static void saveCustom() { File f = LittleFS.open("/custom.txt", "w"); if (!f) return; for (int i = 0; i < numCustomLocal; i++) f.println(customDom[i]); f.close(); }
+// 0 = added, 1 = invalid, 2 = list full, 3 = already listed (by the device or the cloud)
 static int addCustom(String raw) {
   String d = cleanDomain(raw);
   if (!d.length()) return 1;
   for (int i = 0; i < numCustom; i++) if (customDom[i] == d) return 3;
   if (numCustom >= MAX_CUSTOM) return 2;
-  customDom[numCustom] = d; customHash[numCustom] = fnv40(d.c_str(), d.length()); numCustom++; saveCustom();
+  localInsert(customDom, customHash, numCustom, numCustomLocal, d); saveCustom();
   cacheFlush();                          // it may be the CNAME target of something already cached
   return 0;
 }
 static void removeCustom(String raw) {
-  String d = cleanDomain(raw);
-  if (!d.length()) { raw.trim(); raw.toLowerCase(); d = raw; }
-  for (int i = 0; i < numCustom; i++) if (customDom[i] == d) {
-    for (int j = i; j < numCustom - 1; j++) { customDom[j] = customDom[j+1]; customHash[j] = customHash[j+1]; }
-    numCustom--; saveCustom(); cacheFlush(); return;
-  }
+  // the reload puts back a cloud entry the removed one was hiding, and flushes the cache
+  if (localRemove(customDom, customHash, numCustom, numCustomLocal, raw)) { saveCustom(); cloudListsLoad(); }
 }
 static void loadAllow() {
-  numAllow = 0; File f = LittleFS.open("/allow.txt", "r"); if (!f) return;
+  numAllow = numAllowLocal = 0; File f = LittleFS.open("/allow.txt", "r"); if (!f) return;
   while (f.available() && numAllow < MAX_ALLOW) {
     String l = cleanDomain(f.readStringUntil('\n'));
     if (l.length()) { allowDom[numAllow] = l; allowHash[numAllow] = fnv40(l.c_str(), l.length()); numAllow++; }
   }
   f.close();
+  numAllowLocal = numAllow;
 }
-static void saveAllow() { File f = LittleFS.open("/allow.txt", "w"); if (!f) return; for (int i = 0; i < numAllow; i++) f.println(allowDom[i]); f.close(); }
-// 0 = added, 1 = invalid, 2 = list full, 3 = already listed
+static void saveAllow() { File f = LittleFS.open("/allow.txt", "w"); if (!f) return; for (int i = 0; i < numAllowLocal; i++) f.println(allowDom[i]); f.close(); }
+// 0 = added, 1 = invalid, 2 = list full, 3 = already listed (by the device or the cloud)
 static int addAllow(String raw) {
   String d = cleanDomain(raw);
   if (!d.length()) return 1;
   for (int i = 0; i < numAllow; i++) if (allowDom[i] == d) return 3;
   if (numAllow >= MAX_ALLOW) return 2;
-  allowDom[numAllow] = d; allowHash[numAllow] = fnv40(d.c_str(), d.length()); numAllow++; saveAllow();
+  localInsert(allowDom, allowHash, numAllow, numAllowLocal, d); saveAllow();
   cacheFlush();                          // cached answers were decided without it
   return 0;
 }
 static void removeAllow(String raw) {
-  String d = cleanDomain(raw);
-  if (!d.length()) { raw.trim(); raw.toLowerCase(); d = raw; }
-  for (int i = 0; i < numAllow; i++) if (allowDom[i] == d) {
-    for (int j = i; j < numAllow - 1; j++) { allowDom[j] = allowDom[j+1]; allowHash[j] = allowHash[j+1]; }
-    numAllow--; saveAllow();
-    cacheFlush();                        // an allowed CNAME chain may be cached
-    return;
-  }
+  // the reload puts back a cloud entry the removed one was hiding, and flushes the cache
+  // (an allowed CNAME chain may be cached)
+  if (localRemove(allowDom, allowHash, numAllow, numAllowLocal, raw)) { saveAllow(); cloudListsLoad(); }
 }
 static int bannedIndex(uint32_t ip) { for (int i = 0; i < numBanned; i++) if (bannedIP[i] == ip) return i; return -1; }
 static bool isBannedIP(uint32_t ip) { return bannedIndex(ip) >= 0; }
@@ -1513,6 +1534,12 @@ static void handleStats() {
   o.raw(",\"upstat\":"); o.str(updateStatus.c_str());
   o.fmt(",\"listChanged\":%ld,\"listChecked\":%ld,\"now\":%ld", (long)listChangedAt, (long)listCheckedAt,
         clockValid() ? (long)time(nullptr) : 0L);
+  // custom/allow entries from index customLocal/allowLocal on came from the cloud settings
+  o.fmt(",\"customLocal\":%d,\"allowLocal\":%d", numCustomLocal, numAllowLocal);
+  if (cloudHash) o.fmt(",\"cloudVer\":\"%08lx\"", (unsigned long)cloudHash); else o.raw(",\"cloudVer\":\"\"");
+  o.fmt(",\"cloudAt\":%ld,\"cloudChk\":%ld,\"cloudSecs\":%u,\"cloudFull\":%u,\"cloudBad\":%u", (long)cloudAppliedAt,
+        (long)cloudCheckedAt, (unsigned)cloudSecs, (unsigned)cloudFull, (unsigned)cloudBad);
+  o.raw(",\"cloudErr\":"); o.str(cloudErr.c_str());
   o.fmt(",\"blocking\":%s,\"resumeIn\":%lu,\"defcreds\":%s,\"ota\":%s", blockingOn ? "true" : "false",
         (unsigned long)resumeIn, defcreds ? "true" : "false", ota ? "true" : "false");
   o.raw(",\"clients\":[");
@@ -1619,14 +1646,15 @@ static void handleTop() {
 // ---------- settings backup / restore ----------
 // Plain-text file with [custom] [allow] [banned] [upstream] [update] sections. Flashing the
 // filesystem image (uploadfs) wipes all of these, so the dashboard offers a download first.
+// Only the device's own custom/allow entries: the cloud ones come back from the cloud.
 static void handleBackup() {
   if (busyReply()) return;
   if (!requireAuth()) return;
-  String b; b.reserve(400 + (numCustom + numAllow) * 28);
+  String b; b.reserve(400 + (numCustomLocal + numAllowLocal) * 28);
   b += "# C3 AdBlock settings backup\n[custom]\n";
-  for (int i = 0; i < numCustom; i++) { b += customDom[i]; b += '\n'; }
+  for (int i = 0; i < numCustomLocal; i++) { b += customDom[i]; b += '\n'; }
   b += "[allow]\n";
-  for (int i = 0; i < numAllow; i++) { b += allowDom[i]; b += '\n'; }
+  for (int i = 0; i < numAllowLocal; i++) { b += allowDom[i]; b += '\n'; }
   b += "[banned]\n";
   for (int i = 0; i < numBanned; i++) { b += IPAddress(bannedIP[i]).toString(); b += '\n'; }
   b += "[upstream]\nmode=";
@@ -1640,6 +1668,7 @@ static void handleBackup() {
 }
 static void saveUpdateCfg();             // defined with the remote auto-update
 // Replaces every section present in the uploaded file; sections it lacks are left alone.
+// [custom] / [allow] replace the device's own entries; the cloud entries are re-read afterwards.
 static void handleRestore() {
   if (!requireAuth()) return;
   const String body = web.arg("plain");
@@ -1684,8 +1713,9 @@ static void handleRestore() {
       else if (l.startsWith("at=")) { atSeen = true; atMin = parseHHMM(l.substring(3)); }
     }
   }
-  if (hasCustom) saveCustom();
-  if (hasAllow) saveAllow();
+  if (hasCustom) { numCustomLocal = numCustom; saveCustom(); }
+  if (hasAllow) { numAllowLocal = numAllow; saveAllow(); }
+  if (hasCustom || hasAllow) cloudListsLoad(false);   // upstreamApply() below flushes the cache
   if (hasBanned) saveBanned();
   String upMsg = "未變更";
   if (hasUp) {
@@ -1704,7 +1734,7 @@ static void handleRestore() {
     saveUpdateCfg();
   }
   upstreamApply();                       // also flushes the answer cache
-  web.send(200, TXT, "已還原：自訂封鎖 " + String(numCustom) + " 筆、白名單 " + String(numAllow) + " 筆、封鎖的裝置 " +
+  web.send(200, TXT, "已還原：自訂封鎖 " + String(numCustomLocal) + " 筆、白名單 " + String(numAllowLocal) + " 筆、封鎖的裝置 " +
                      String(numBanned) + " 台、上游 DNS " + upMsg);
 }
 
@@ -1948,6 +1978,232 @@ static uint8_t remoteListCheck(const String& url, bool inTask = false) {
   return listHash && (uint32_t)strtoul(body.c_str(), nullptr, 16) == listHash ? VER_SAME : VER_CHANGED;
 }
 
+// ---------- cloud settings ----------
+// The owner edits cloud_settings.txt in the GitHub repository. The cloud workflow checks it
+// (tools/build_settings.py) and publishes settings.txt next to the list, plus manifest.txt with the
+// FNV-1a hashes of both files. The list job reads manifest.txt instead of blocklist.ver (one small
+// file either way), downloads settings.txt only when its hash changed, and the loop applies it:
+//   [custom] [allow]   added to the device's own entries and kept apart from them: the dashboard
+//                      can't remove them, a backup doesn't contain them, and an entry deleted in the
+//                      cloud disappears from every device.
+//   [upstream] [update] [pause]   set on every device whenever the cloud file changes. A change made
+//                      on the dashboard lasts until the next cloud change. A section the file lacks
+//                      stays each device's own setting.
+// Least privilege, because the download skips certificate checks like the list does: the cloud
+// can't change the list URL (a wrong one would cut the device off for good), may point the
+// upstream DNS only at the well-known public resolvers below (never at an arbitrary server), may
+// set the check interval to 24 hours at most and pause blocking for 7 days at most.
+enum : uint8_t { CS_CUSTOM = 1, CS_ALLOW = 2, CS_UPSTREAM = 4, CS_UPDATE = 8, CS_PAUSE = 16 };
+static const size_t CLOUD_MAX_BYTES = 16384;          // tools/build_settings.py refuses bigger files
+static const long   MAX_CLOUD_PAUSE_S = 7L * 86400;
+// tools/build_settings.py has the same list (a test keeps them equal)
+static const uint8_t CLOUD_RESOLVERS[][4] = {
+  {1, 1, 1, 1}, {1, 0, 0, 1}, {1, 1, 1, 2}, {1, 0, 0, 2}, {1, 1, 1, 3}, {1, 0, 0, 3},   // Cloudflare
+  {8, 8, 8, 8}, {8, 8, 4, 4},                                                           // Google
+  {9, 9, 9, 9}, {149, 112, 112, 112},                                                   // Quad9
+  {101, 101, 101, 101}, {101, 102, 103, 104},                                           // TWNIC Quad101
+  {168, 95, 1, 1}, {168, 95, 192, 1},                                                   // HiNet
+};
+static bool cloudResolver(const IPAddress& a) {
+  for (const auto& r : CLOUD_RESOLVERS) if (a == IPAddress(r[0], r[1], r[2], r[3])) return true;
+  return false;
+}
+static uint16_t cloudBadScalars = 0;     // of cloudBad: [upstream] / [update] values not applied
+static time_t   cloudPauseUntil = 0;     // [pause] until=, 0 = none
+static bool     cloudPauseCheck = false; // apply cloudPauseUntil once the clock is set
+static bool     cloudPaused = false;     // blocking is paused because the cloud said so
+static uint8_t cloudSecBit(const String& sec) {
+  return sec == "[custom]" ? CS_CUSTOM : sec == "[allow]" ? CS_ALLOW : sec == "[upstream]" ? CS_UPSTREAM
+       : sec == "[update]" ? CS_UPDATE : sec == "[pause]" ? CS_PAUSE : 0;
+}
+static void saveCloudCfg() {
+  File f = LittleFS.open("/cloud.cfg", "w"); if (!f) return;
+  f.printf("%08lx\n%ld\n%u\n%ld\n", (unsigned long)cloudHash, (long)cloudAppliedAt, (unsigned)cloudBadScalars,
+           (long)cloudPauseUntil);
+  f.close();
+}
+// Truncates both lists to the device's own entries, then appends the cloud entries from /cloud.txt
+// (a name the device already lists is skipped). Also notes which sections the file has.
+static void cloudListsLoad(bool flush) {
+  for (int i = numCustomLocal; i < MAX_CUSTOM; i++) customDom[i] = String();   // frees the old ones
+  for (int i = numAllowLocal; i < MAX_ALLOW; i++) allowDom[i] = String();
+  numCustom = numCustomLocal; numAllow = numAllowLocal;
+  cloudSecs = 0; cloudFull = 0; uint16_t bad = 0;
+  File f = LittleFS.open("/cloud.txt", "r");
+  if (f) {
+    uint8_t sec = 0;
+    while (f.available()) {
+      String l = f.readStringUntil('\n'); l.trim();
+      if (!l.length() || l[0] == '#') continue;
+      if (l[0] == '[') { sec = cloudSecBit(l); cloudSecs |= sec; continue; }
+      if (sec != CS_CUSTOM && sec != CS_ALLOW) continue;
+      const String d = cleanDomain(l);
+      if (!d.length()) { bad++; continue; }
+      const bool c = sec == CS_CUSTOM;
+      String* dom = c ? customDom : allowDom; uint64_t* hsh = c ? customHash : allowHash;
+      int& n = c ? numCustom : numAllow;
+      bool dup = false; for (int i = 0; i < n; i++) if (dom[i] == d) { dup = true; break; }
+      if (dup) continue;
+      if (n >= (c ? MAX_CUSTOM : MAX_ALLOW)) { cloudFull++; continue; }
+      dom[n] = d; hsh[n] = fnv40(d.c_str(), d.length()); n++;
+    }
+    f.close();
+  }
+  cloudBad = bad + cloudBadScalars;
+  if (flush) cacheFlush();               // answers were decided with the old entries
+}
+static void loadCloud() {                // boot, after loadCustom() / loadAllow()
+  File f = LittleFS.open("/cloud.cfg", "r");
+  if (f) {
+    cloudHash = strtoul(f.readStringUntil('\n').c_str(), nullptr, 16);
+    cloudAppliedAt = (time_t)f.readStringUntil('\n').toInt();
+    cloudBadScalars = (uint16_t)f.readStringUntil('\n').toInt();
+    cloudPauseUntil = (time_t)f.readStringUntil('\n').toInt();
+    f.close();
+  }
+  cloudPauseCheck = cloudPauseUntil != 0;  // a cloud pause still running resumes after a reboot
+  cloudListsLoad(false);
+}
+// "YYYY-MM-DD HH:MM" in Taiwan time (UTC+8, no DST: LOCAL_TZ) -> epoch; 0 = empty or invalid.
+// By hand: sscanf() + mktime() added ~24 KB of flash.
+static time_t parseLocalTime(const String& v) {
+  if (v.length() != 16 || v[4] != '-' || v[7] != '-' || v[10] != ' ' || v[13] != ':') return 0;
+  for (int i : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15}) if (v[i] < '0' || v[i] > '9') return 0;
+  const long Y = v.substring(0, 4).toInt(), Mo = v.substring(5, 7).toInt(), D = v.substring(8, 10).toInt();
+  const long h = v.substring(11, 13).toInt(), m = v.substring(14, 16).toInt();
+  if (Y < 2024 || Mo < 1 || Mo > 12 || D < 1 || D > 31 || h > 23 || m > 59) return 0;
+  // days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's days_from_civil)
+  const long y = Y - (Mo <= 2), era = y / 400, yoe = y - era * 400;
+  const long doy = (153 * (Mo + (Mo > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+  const long days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+  return (time_t)(days * 86400 + h * 3600 + m * 60 - 8 * 3600);
+}
+// Loop, clock set: pause until cloudPauseUntil (7 days at most), or end a pause the cloud started.
+static void cloudPauseApply() {
+  const time_t now = time(nullptr);
+  if (cloudPauseUntil > now) {
+    long secs = (long)(cloudPauseUntil - now);
+    if (secs > MAX_CLOUD_PAUSE_S) secs = MAX_CLOUD_PAUSE_S;
+    blockingOn = false; resumeAt = millis() + (uint32_t)secs * 1000UL; if (!resumeAt) resumeAt = 1;
+    cloudPaused = true;
+    Serial.printf("[cloud] blocking paused for %ld s\n", secs);
+  } else if (cloudPaused) {
+    if (!blockingOn) { blockingOn = true; resumeAt = 0; cacheFlush(); }
+    cloudPaused = false;
+    Serial.println("[cloud] pause ended");
+  }
+}
+// Loop: /cloud.new (downloaded and hash-checked by the list job) -> /cloud.txt, applied.
+static void applyCloudSettings(uint32_t h) {
+  File f = LittleFS.open("/cloud.new", "r");
+  if (!f) { cloudErr = "無法讀取下載的設定"; return; }
+  uint8_t sec = 0, secs = 0;
+  String mode, ip, at, until; long hours = -1; bool atSeen = false;
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    if (!l.length() || l[0] == '#') continue;
+    if (l[0] == '[') { sec = cloudSecBit(l); secs |= sec; continue; }
+    if (sec == CS_UPSTREAM) { if (l.startsWith("mode=")) mode = l.substring(5); else if (l.startsWith("ip=")) ip = l.substring(3); }
+    else if (sec == CS_UPDATE) {
+      if (l.startsWith("hours=")) hours = l.substring(6).toInt();
+      else if (l.startsWith("at=")) { atSeen = true; at = l.substring(3); at.trim(); }
+    } else if (sec == CS_PAUSE && l.startsWith("until=")) { until = l.substring(6); until.trim(); }
+  }
+  f.close();
+  LittleFS.remove("/cloud.txt");
+  if (!LittleFS.rename("/cloud.new", "/cloud.txt")) { cloudErr = "無法寫入儲存空間"; return; }
+  uint16_t bad = 0;
+  if (secs & CS_UPSTREAM) {
+    IPAddress a; mode.trim(); ip.trim();
+    bool ok = true;
+    if (mode == "router") upstreamMode = UP_ROUTER;
+    else if (mode == "builtin") upstreamMode = UP_BUILTIN;
+    else if (mode == "custom" && a.fromString(ip) && cloudResolver(a)) { upstreamSaved = a; upstreamMode = UP_CUSTOM; }
+    else { ok = false; bad++; }          // keep the device's setting
+    if (ok) { upAlt = false; upstreamSave(); }
+  }
+  if (secs & CS_UPDATE) {
+    if (hours >= 1 && hours <= 24) updateIntervalH = (uint32_t)hours; else if (hours != -1) bad++;
+    if (atSeen) { const int16_t m = parseHHMM(at); if (m >= 0 || !at.length()) { updateAtMin = m; fetchDay = -1; } else bad++; }
+    saveUpdateCfg();
+  }
+  if (secs & CS_PAUSE) {
+    cloudPauseUntil = parseLocalTime(until);
+    if (!cloudPauseUntil && until.length()) bad++;
+    cloudPauseCheck = true;              // the loop applies it (needs the clock)
+  } else cloudPauseUntil = 0;
+  cloudHash = h; cloudAppliedAt = clockValid() ? time(nullptr) : 0; cloudErr = ""; cloudBadScalars = bad;
+  saveCloudCfg();
+  cloudListsLoad(false);
+  upstreamApply();                       // also flushes the answer cache
+  Serial.printf("[cloud] applied %08lx: sections %02x, custom %d, allow %d, ignored %u, no room %u\n",
+                (unsigned long)h, secs, numCustom - numCustomLocal, numAllow - numAllowLocal,
+                (unsigned)cloudBad, (unsigned)cloudFull);
+}
+// URL of another file in the list's folder (the GitHub release): .../blocklist.bin -> .../name
+static String siblingUrl(const String& url, const char* name) {
+  return url.substring(0, url.lastIndexOf('/') + 1) + name;
+}
+// List job: read a small body to `out` (manifest) or save it to `path` with its FNV-1a (settings).
+// Returns the HTTP status, or < 0 when the connection, the size or the file failed.
+static int fetchSmall(const String& url, String* out, const char* path, uint32_t* fnvOut) {
+  WiFiClientSecure cs; cs.setInsecure();
+#if !defined(ESP8266)
+  cs.setHandshakeTimeout(15);
+#endif
+  WiFiClient cl;
+  HTTPClient http; http.setTimeout(10000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!(url.startsWith("https") ? http.begin(cs, url) : http.begin(cl, url))) return -1;
+  int code = http.GET();
+  const int len = http.getSize();
+  if (code == HTTP_CODE_OK && out) {
+    if (len > 0 && len < 256) *out = http.getString(); else code = -2;
+  } else if (code == HTTP_CODE_OK) {
+    File f;
+    if (len <= 0 || len > (int)CLOUD_MAX_BYTES || !(f = LittleFS.open(path, "w"))) code = -2;
+    else {
+      WiFiClient* st = http.getStreamPtr();
+      uint8_t b[256]; int got = 0; uint32_t h = 2166136261u, idle = millis();
+      while (got < len) {
+        const size_t av = st->available();
+        if (av) {
+          const int n = st->readBytes(b, av < sizeof(b) ? av : sizeof(b));
+          if (n <= 0) continue;
+          if (f.write(b, n) != (size_t)n) break;
+          for (int i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+          got += n; idle = millis();
+        } else if (!http.connected() || millis() - idle > 10000) break;
+        else delay(5);
+      }
+      f.close();
+      *fnvOut = h;
+      if (got != len) code = -3;
+    }
+  }
+  http.end();
+  return code;
+}
+// manifest.txt: "list=<8 hex>" and "settings=<8 hex>" lines. VER_SAME = read (a missing line
+// leaves 0), VER_NONE = this URL has no manifest (older release, own server), VER_ERROR = try later.
+static uint8_t readManifest(const String& url, uint32_t& list, uint32_t& set) {
+  list = set = 0;
+  if (!url.endsWith(".bin")) return VER_NONE;
+  String body;
+  const int code = fetchSmall(siblingUrl(url, "manifest.txt"), &body, nullptr, nullptr);
+  if (code == HTTP_CODE_NOT_FOUND) return VER_NONE;
+  if (code != HTTP_CODE_OK) return VER_ERROR;
+  bool any = false;
+  int pos = 0;
+  while (pos < (int)body.length()) {
+    int nl = body.indexOf('\n', pos); if (nl < 0) nl = body.length();
+    String l = body.substring(pos, nl); pos = nl + 1; l.trim();
+    if (l.length() == 13 && l.startsWith("list=")) { list = strtoul(l.c_str() + 5, nullptr, 16); any = true; }
+    else if (l.length() == 17 && l.startsWith("settings=")) { set = strtoul(l.c_str() + 9, nullptr, 16); any = true; }
+  }
+  return any ? VER_SAME : VER_ERROR;
+}
+
 // ---------- list download ----------
 // A download has two parts. Connecting (TLS to github.com, then to the CDN it redirects to) is one
 // blocking call of ~2 s, so it runs in the background list job (below) and DNS keeps answering.
@@ -2092,8 +2348,9 @@ static bool receiveList(ListConn& c) {
 
 // ---------- background list job ----------
 // Scheduled checks, the connection for a download they lead to, the 5-minute retry and the
-// dashboard's 立即下載 all start here. The job does the blocking network calls (the .ver request
-// and the connect + GET of the list); the loop reads the body (see "list download" above).
+// dashboard's 立即下載 all start here. The job does the blocking network calls (manifest.txt, or
+// blocklist.ver where there is no manifest; settings.txt when it changed; the connect + GET of the
+// list); the loop applies the settings and reads the list body (see "list download" above).
 enum : uint8_t { JOB_SCHEDULED = 0, JOB_RETRY, JOB_MANUAL };
 static volatile bool jobDownloaded = false;    // this job connected for a full download
 static String verUrl;                          // set by the loop before the task starts
@@ -2102,9 +2359,28 @@ static bool jobAllowFull = false;              // may a URL without .ver be down
 static String jobWhy;                          // written by the task, read once verState is final
 static ListConn jobConn;                       // opened by the task, read and closed by the loop
 static uint32_t lastFullFetchMs = 0;           // last full download attempt
+enum : uint8_t { SET_NONE = 0, SET_READY, SET_FAILED };
+static uint8_t  jobSet = SET_NONE;             // settings.txt: SET_READY = in /cloud.new, hash checked
+static uint32_t jobSetHash = 0;                // its hash from the manifest
+static int      jobSetCode = 0;                // HTTP status / fetchSmall() error, -9 = hash mismatch
+static bool     jobManifest = false;           // the manifest was read
 
 static void listTask(void*) {
-  uint8_t st = jobKind != JOB_SCHEDULED ? VER_CHANGED : remoteListCheck(verUrl, true);
+  uint32_t mList, mSet;
+  const uint8_t man = readManifest(verUrl, mList, mSet);
+  jobManifest = man == VER_SAME;
+  if (jobManifest && mSet && mSet != cloudHash) {        // the cloud settings changed
+    uint32_t h = 0;
+    jobSetHash = mSet;
+    jobSetCode = fetchSmall(siblingUrl(verUrl, "settings.txt"), nullptr, "/cloud.new", &h);
+    if (jobSetCode == HTTP_CODE_OK && h != mSet) jobSetCode = -9;   // e.g. read while being replaced
+    jobSet = jobSetCode == HTTP_CODE_OK ? SET_READY : SET_FAILED;
+  }
+  uint8_t st;
+  if (jobKind != JOB_SCHEDULED) st = VER_CHANGED;        // 立即下載 / retry: always download
+  else if (man == VER_SAME) st = !mList ? VER_ERROR : listHash && mList == listHash ? VER_SAME : VER_CHANGED;
+  else if (man == VER_NONE) st = remoteListCheck(verUrl, true);
+  else st = VER_ERROR;
   if (st == VER_CHANGED || (st == VER_NONE && jobAllowFull)) {
     jobDownloaded = true;
     st = openList(verUrl, jobConn, jobWhy, true) ? VER_STREAM : VER_FAILED;
@@ -2128,6 +2404,7 @@ static bool startListJob(const String& url, uint8_t kind) {
   jobKind = kind;
   jobAllowFull = updateAtMin >= 0 || !lastFullFetchMs || millis() - lastFullFetchMs >= updateIntervalH * 3600000UL;
   jobDownloaded = false; jobWhy = "";
+  jobSet = SET_NONE; jobManifest = false;
   verState = VER_BUSY;
   // 8 KB: the job peaked at ~4.3 KB of stack (TLS handshakes; measured 2026-12-05)
   if (xTaskCreate(listTask, "listjob", 8192, nullptr, 1, nullptr) != pdPASS) { verState = VER_IDLE; return false; }
@@ -2148,6 +2425,15 @@ static void pollScheduledFetch() {         // loop: act on a finished background
   const uint8_t st = verState;
   if (st == VER_BUSY || st == VER_IDLE) return;
   if (jobDownloaded) lastFullFetchMs = millis();
+  if (jobManifest) cloudCheckedAt = clockValid() ? time(nullptr) : 0;
+  if (jobSet == SET_READY) applyCloudSettings(jobSetHash);
+  else if (jobSet == SET_FAILED) {
+    LittleFS.remove("/cloud.new");
+    cloudErr = jobSetCode == -9 ? String("內容和版本不符，下次檢查再試")
+             : "下載失敗（" + (jobSetCode > 0 ? "HTTP " + String(jobSetCode) : String("連線錯誤 ") + String(jobSetCode)) + "），下次檢查再試";
+    Serial.printf("[cloud] settings.txt: %s\n", cloudErr.c_str());
+  }
+  jobSet = SET_NONE;
   const uint8_t kind = jobKind;
   switch (st) {
     case VER_ERROR: Serial.println("[remote] .ver check failed; next check"); break;
@@ -2420,7 +2706,7 @@ void setup() {
     buildFlashIndex();
   }
   cacheInit();                           // before upstreamLoad(): it flushes the cache
-  loadCustom(); loadAllow(); loadBanned(); loadUpdateCfg(); loadListInfo(); upstreamLoad(); initBypass();
+  loadCustom(); loadAllow(); loadCloud(); loadBanned(); loadUpdateCfg(); loadListInfo(); upstreamLoad(); initBypass();
   Serial.printf("custom: %d, banned: %d\n", numCustom, numBanned);
   Serial.printf("[mem] free heap %u bytes\n", (unsigned)ESP.getFreeHeap());
 
@@ -2511,9 +2797,10 @@ void setup() {
     blockingOn = false;
     if (s > 0) { resumeAt = millis() + (uint32_t)s * 1000UL; if (!resumeAt) resumeAt = 1; }
     else resumeAt = 0;
+    cloudPaused = false;                 // the dashboard's pause: the cloud won't end it
     web.send(200, TXT, "paused");
   });
-  web.on("/resume", []() { if (!requireAuth()) return; blockingOn = true; resumeAt = 0; cacheFlush(); web.send(200, TXT, "resumed"); });
+  web.on("/resume", []() { if (!requireAuth()) return; blockingOn = true; resumeAt = 0; cloudPaused = false; cacheFlush(); web.send(200, TXT, "resumed"); });
   web.on("/forgetwifi", []() { if (!requireAuth()) return; web.send(200, TXT, "已清除 WiFi 設定，正在重新開機進入設定模式（熱點 C3-AdBlock-XXXX）");
     prefs.begin("wifi", false); prefs.clear(); prefs.end(); delay(500); ESP.restart(); });
   web.on("/upload", HTTP_POST, handleUploadDone, handleUpload);      // blocklist OTA (auth inside handleUpload)
@@ -2654,7 +2941,8 @@ static void watchHealth() {
 
 void loop() {
   feedWdt();
-  if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; cacheFlush(); }   // replies cached while paused skipped the CNAME check
+  if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; cloudPaused = false; cacheFlush(); }   // replies cached while paused skipped the CNAME check
+  if (cloudPauseCheck && clockValid()) { cloudPauseCheck = false; cloudPauseApply(); }   // [pause] of the cloud settings
   if (otaEnabled) ArduinoOTA.handle();
   web.handleClient();                    // heavy replies back off under memory pressure: busyReply()
   bool busy = handleUpstream();

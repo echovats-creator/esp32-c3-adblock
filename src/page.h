@@ -57,7 +57,8 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <h2>封鎖清單 &mdash; 遠端自動更新</h2>
 <div style=margin-bottom:6px><input id=uurl placeholder="https://host/blocklist.bin" size=40> 每天 <input id=uat type=time value="05:17"> 下載（清空時間則改成每 <input id=uiv size=2 value=24> 小時檢查；設 1 = 每 15 分鐘檢查一次，清單有變才下載）
 <button onclick=saveUpd()>儲存</button> <button onclick=fetchNow()>立即下載</button></div>
-<div style="color:#8b949e;font-size:12px;margin-bottom:18px">裝置會定期下載預先產生好的 <code>blocklist.bin</code>（例如 GitHub release 的檔案）。上次結果：<span id=ustat>&mdash;</span></div>
+<div style="color:#8b949e;font-size:12px;margin-bottom:6px">裝置會定期下載預先產生好的 <code>blocklist.bin</code>（例如 GitHub release 的檔案）。上次結果：<span id=ustat>&mdash;</span></div>
+<div style="color:#8b949e;font-size:12px;margin-bottom:18px">雲端設定（GitHub 專案裡的 <code>cloud_settings.txt</code>，檢查清單時一起檢查）：<span id=cstat>&mdash;</span></div>
 <div id=fwsec style=display:none>
 <h2>韌體 &mdash; 無線更新 (OTA)</h2>
 <form id=fwf style=margin-bottom:6px><input type=file id=fwb accept=.bin><button>更新韌體</button> <span id=fwmsg style=color:#8b949e></span></form>
@@ -69,13 +70,15 @@ h2{font-size:14px;color:#8b949e;margin:18px 0 8px}
 <div style="color:#8b949e;font-size:12px;margin-bottom:18px">沒被封鎖的查詢會轉給這個 DNS。預設的 Cloudflare 1.1.1.2 在台灣最快，也會擋惡意網站；連續沒回應時會自動改用備援（預設 → Quad9；自訂或路由器 → 內建），30 分鐘後再試回原本的。如果這台是 Pi-hole／AdGuard 的<i>備援</i>，請保留預設值。</div>
 <h2>設定備份</h2>
 <div style=margin-bottom:6px><button onclick=dlBackup()>下載備份</button> <button onclick=rsf.click()>從備份還原…</button><input type=file id=rsf accept=.txt style=display:none> <span id=bkmsg style=color:#8b949e></span></div>
-<div style="color:#8b949e;font-size:12px;margin-bottom:18px">包含自訂封鎖、白名單、封鎖的裝置、上游 DNS 和遠端更新網址。重新燒錄檔案系統會清掉這些設定，燒錄前先下載備份。</div>
+<div style="color:#8b949e;font-size:12px;margin-bottom:18px">包含自訂封鎖、白名單（標「雲端」的除外，那些由雲端設定提供）、封鎖的裝置、上游 DNS 和遠端更新網址。重新燒錄檔案系統會清掉這些設定，燒錄前先下載備份。</div>
 <h2>WIFI</h2>
 <div style=margin-bottom:18px><button onclick="if(confirm('要清除已儲存的 WiFi 並重新開機進入設定模式嗎？'))forgetWifi()">清除 WiFi 設定</button></div>
 </div><script>
 function fmt(n){return Number(n||0).toLocaleString()}
 function since(s){return s==null?'—':s<60?'剛剛':s<3600?Math.floor(s/60)+' 分前':s<86400?Math.floor(s/3600)+' 小時前':Math.floor(s/86400)+' 天前'}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+const CLOUD='<span style=color:#8b949e title="雲端設定的項目：要在 GitHub 專案的 cloud_settings.txt 改">雲端</span>';
+const CS=[[1,'自訂封鎖'],[2,'白名單'],[4,'上游 DNS'],[8,'更新時間'],[16,'暫停']];
 // A plain <img>/<form> CSRF can't set a custom header, only same-origin fetch()
 // can — so requiring this on every mutating request blocks drive-by CSRF even
 // though the server can't otherwise tell a forged request from a real one over
@@ -105,8 +108,9 @@ ct.tBodies[0].innerHTML=s.clients.sort((a,b)=>(b.blocked+b.allowed)-(a.blocked+a
 `<tr><td>${c.ip}${c.banned?' <span class=tag style=color:#f85149>已封鎖</span>':''}</td><td>${c.mac}</td>
 <td class=b>${fmt(c.blocked)}</td><td class=a>${fmt(c.allowed)}</td><td${c.idle>=600?' style=color:#8b949e':''}>${since(c.idle)}</td><td${c.limited?' style=color:#f0883e':''}>${c.limited?fmt(c.limited):'—'}</td>
 <td><button class=ban data-ip="${c.ip}">${c.banned?'解除封鎖':'封鎖裝置'}</button></td></tr>`).join('');
-cl.tBodies[0].innerHTML=s.custom.map(d=>`<tr><td>${esc(d)}</td><td style=text-align:right><button class=rmbtn data-d="${esc(d)}">移除</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
-al.tBodies[0].innerHTML=(s.allow||[]).map(d=>`<tr><td class=a>${esc(d)}</td><td style=text-align:right><button class=unalw data-d="${esc(d)}">移除</button></td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
+const cn=s.customLocal??s.custom.length,an=s.allowLocal??(s.allow||[]).length;
+cl.tBodies[0].innerHTML=s.custom.map((d,i)=>`<tr><td>${esc(d)}</td><td style=text-align:right>${i<cn?`<button class=rmbtn data-d="${esc(d)}">移除</button>`:CLOUD}</td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
+al.tBodies[0].innerHTML=(s.allow||[]).map((d,i)=>`<tr><td class=a>${esc(d)}</td><td style=text-align:right>${i<an?`<button class=unalw data-d="${esc(d)}">移除</button>`:CLOUD}</td></tr>`).join('')||'<tr><td style=color:#8b949e>目前沒有</td></tr>';
 if(document.activeElement!=uurl)uurl.value=s.upurl||'';
 if(document.activeElement!=uiv)uiv.value=s.upiv||24;
 if(document.activeElement!=uat)uat.value=s.upat||'';
@@ -114,6 +118,11 @@ if(document.activeElement!=dnsip)dnsip.value=s.dns||'';
 dnsmsg.textContent=DNS_SRC[s.dnsSource]||s.dnsSource||'';
 const fd=t=>{if(!t)return '未知';let d=new Date(t*1000);return (d.getMonth()+1)+'/'+d.getDate()+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
 ustat.textContent=(s.upstat||'—')+' · 清單內容最後變動 '+fd(s.listChanged)+' · 最後檢查 '+fd(s.listChecked);
+const sec=CS.filter(c=>s.cloudSecs&c[0]).map(c=>c[1]);
+cstat.textContent=(s.cloudVer?'版本 '+s.cloudVer+'，'+fd(s.cloudAt)+' 套用'+(sec.length?'，管理：'+sec.join('、'):'')
++(s.cloudSecs&12?'（這頁改的上游 DNS／更新時間，雲端設定下次變動時會改回雲端的值）':'')
++(s.cloudFull?' · ⚠️ '+s.cloudFull+' 筆放不下（清單最多 200 筆）':'')+(s.cloudBad?' · ⚠️ '+s.cloudBad+' 項無效，已略過':''):'尚未收到')
++' · 最後檢查 '+fd(s.cloudChk)+(s.cloudErr?' · ⚠️ '+s.cloudErr:'');
 let staleD=(s.now&&s.listChanged)?Math.floor((s.now-s.listChanged)/86400):-1,failed=s.upurl&&/^(已拒絕|下載失敗|無法)/.test(s.upstat||'');
 if(s.upurl&&(staleD>=2||failed)){listwarn.style.display='block';listwarn.innerHTML='⚠️ '+(staleD>=2?'<b>封鎖清單已經 '+staleD+' 天沒有新內容。</b>雲端（GitHub）可能沒有產生新清單，請到 GitHub 專案的 Actions 頁面查看。':'')+(failed?' 最近一次下載：'+esc(s.upstat):'')}
 else listwarn.style.display='none';
