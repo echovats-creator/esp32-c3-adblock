@@ -165,12 +165,14 @@ WebServer web(80);
 // back (its own link saturated by a query flood, or a weak signal) held the main loop - and with it
 // every DNS reply in the house - for 204 s in the 2026-12-06 stress test. Here DNS is answered while
 // a reply waits, and a reply gets budgetMs from its first byte and stallMs without progress; past
-// either the connection is reset (RST, its buffers freed at once).
+// either the connection is reset (RST, its buffers freed at once). Since DNS keeps going, the normal
+// limits are long enough for a weak link: 1.5 s without progress cut the 21 KB page off at RSSI -59
+// (one lost segment = an lwIP retransmission timeout of 1 s or more; 2026-12-06).
 static bool serviceDns();              // defined below
 class SafeWebServer : public WebServer {
  public:
   using WebServer::WebServer;
-  uint32_t budgetMs = 4000, stallMs = 1500;   // set by loop(): 300 ms while a query flood is on
+  uint32_t budgetMs = 20000, stallMs = 8000;  // set by loop(): 300 ms while a query flood is on
   void handleClient() override {
     const uint32_t t = millis();
     firstWrite = 0;
@@ -2500,22 +2502,36 @@ static void listTask(void*) {
   vTaskDelete(nullptr);
 }
 
+// A check skipped for want of memory, or during a flood, is not left for the next slot (for a
+// daily update that is tomorrow): pollScheduledFetch() retries it once the flood has been over for
+// 60 s. After a flood the WiFi driver can keep the heap at 30-48 KB (largest block 14-17 KB) for
+// as long as the box runs - short of a download's 50 KB / 20 KB - and re-associating frees it at
+// once (back to ~75 KB within 1 s). The kick costs ~1 s of DNS, so it is done only when a download
+// waits for the memory, never just because the heap is low (a kick 2 minutes after every flood
+// lost 2.9% of the queries right after it; 2026-12-06 extreme tests).
+static bool listWantsMemory = false;
+static uint8_t memKicks = 0;             // kicks for one check: at most 3, 10 minutes apart
+static uint32_t lastMemKick = 0;
 static bool startListJob(const String& url, uint8_t kind) {
   if (verState != VER_IDLE) return false;  // a job is still running or not yet handled
+  if (kind != JOB_RETRY) memKicks = 0;
   // TLS needs ~45 KB in total (largest piece ~17 KB) + 8 KB task stack, all returned when the
   // task ends. Normal: ~78 KB free, largest block ~25 KB (measured 2026-12-05; full downloads
-  // work there). Short of that (a flood is going on) skip; the next check comes soon.
+  // work there).
   if (ESP.getFreeHeap() < 50000 || ESP.getMaxAllocHeap() < 20000) {
     Serial.printf("[remote] check skipped, heap %u / block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    listWantsMemory = true;
     return false;
   }
   // A query flood: the heap can pass the test above and still fail the handshake a moment later
   // ("BIGNUM - Memory allocation failed", 2026-12-06 stress test), and the TLS buffers then come
-  // out of what the WiFi driver needs to receive. Scheduled checks wait for the next slot.
+  // out of what the WiFi driver needs to receive.
   if (kind != JOB_MANUAL && lastOverflowMs && millis() - lastOverflowMs < 10000UL) {
     Serial.println("[remote] check skipped: query flood");
+    listWantsMemory = true;
     return false;
   }
+  listWantsMemory = false;
   verUrl = url; verUrl.trim();
   if (!verUrl.length()) { updateStatus = "尚未設定網址"; return false; }
   jobKind = kind;
@@ -2532,11 +2548,28 @@ static void scheduledFetch(const String& url) { startListJob(url, JOB_SCHEDULED)
 // A scheduled download that fails (e.g. it ran while the cloud was replacing the release asset,
 // which briefly 404s) is retried once 5 minutes later instead of waiting for the next slot.
 static uint32_t fetchRetryAt = 0;
+static void applyTxPower();
 static void pollScheduledFetch() {         // loop: act on a finished background job
+  if (listWantsMemory && !fetchRetryAt && verState == VER_IDLE &&
+      !(lastOverflowMs && millis() - lastOverflowMs < 60000UL)) {
+    const uint32_t now = millis();
+    if (ESP.getFreeHeap() >= 50000 && ESP.getMaxAllocHeap() >= 20000) {
+      listWantsMemory = false;
+      fetchRetryAt = now | 1;
+    } else if (memKicks < 3 && (!lastMemKick || now - lastMemKick > 600000UL)) {
+      listWantsMemory = false;
+      memKicks++;
+      lastMemKick = now;
+      Serial.printf("[remote] a download waits for memory (heap %u B, block %u B) -> re-kicking WiFi, retry in 20 s\n",
+                    ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+      WiFi.reconnect(); applyTxPower();
+      fetchRetryAt = (now + 20000UL) | 1;
+    }
+  }
   if (fetchRetryAt && (int32_t)(millis() - fetchRetryAt) >= 0 && verState == VER_IDLE) {
     fetchRetryAt = 0;
-    Serial.println("[remote] retrying the failed scheduled download");
-    if (!startListJob(updateUrl, JOB_RETRY)) Serial.println("[remote] retry could not start; next scheduled check");
+    Serial.println("[remote] retrying the skipped or failed check");
+    if (!startListJob(updateUrl, JOB_RETRY) && !listWantsMemory) Serial.println("[remote] retry could not start; next scheduled check");
     return;
   }
   const uint8_t st = verState;
@@ -2926,7 +2959,8 @@ void setup() {
     if (!requireAuth()) return;
     if (!updateUrl.length()) { web.send(200, TXT, "尚未設定網址"); return; }
     if (startListJob(updateUrl, JOB_MANUAL)) { updateStatus = "背景下載中…"; web.send(200, TXT, "已開始在背景下載，約 30 秒後完成（DNS 照常運作）"); }
-    else web.send(200, TXT, verState != VER_IDLE ? "正在檢查或下載中，請稍候再看結果" : "記憶體不足，請稍後再試");
+    else web.send(200, TXT, verState != VER_IDLE ? "正在檢查或下載中，請稍候再看結果"
+                            : listWantsMemory ? "記憶體不足，稍後會自動重試（DNS 照常運作）" : "記憶體不足，請稍後再試");
   });
   web.on("/setupdate", []() {
     if (!requireAuth()) return;
@@ -3058,12 +3092,40 @@ static void watchHealth() {
     const uint32_t silent = now - heard;
     if (silent > 90000UL && now - lastProbe > 30000UL) { lastProbe = now; probeUpstream(); }
     // Fragmented heap (no block big enough for a WiFi receive buffer) + silence = deaf radio:
-    // kick sooner than the general 3-minute rule.
-    const bool fragmented = silent > 45000UL && maxAllocHeap() < 2048;
+    // kick after 10 s, not the general 3 minutes (was 45 s: two 45 s outages in the 2026-12-06
+    // 30-minute extreme test). Not while a list job runs (it fragments the heap on its own).
+    const bool deaf = silent > 10000UL && maxAllocHeap() < 2048 && verState == VER_IDLE;
+    // Memory still exhausted after a flood has ended (2026-12-06 30-minute extreme tests): the WiFi
+    // driver kept the heap at ~10 KB with no block for a receive buffer, and the radio went deaf -
+    // or half-deaf, letting a few queries in, so the silence rules never fired and it limped on for
+    // 26 minutes. Re-associating frees it at once (heap back to ~80 KB within 1 s). During a flood
+    // a low heap is normal and a kick would only add outages, so: no ring overflow for 10 s, no
+    // list job, heap under 16 KB or no block over 4 KB, for 15 s in a row. After 3 kicks that
+    // didn't bring the heap back over 40 KB, only every 10 minutes.
+    static uint32_t stuckSince = 0;
+    static uint8_t stuckKicks = 0;
+    const uint32_t heapNow0 = ESP.getFreeHeap(), blkNow0 = maxAllocHeap();
+    if (heapNow0 > 40960) stuckKicks = 0;
+    const bool stuckLow = verState == VER_IDLE && !(lastOverflowMs && now - lastOverflowMs < 10000UL) &&
+                          (heapNow0 < 16384 || blkNow0 < 4096);
+    if (!stuckLow) stuckSince = 0;
+    else if (!stuckSince) stuckSince = now | 1;
+    const bool stuck = stuckSince && now - stuckSince > 15000UL;
+    // (A heap that settles at 30-48 KB after a flood is left alone here: the radio works; only a
+    // list download needs more, and pollScheduledFetch() frees it when one does.)
     if (silent > 600000UL) rebootWith("network silent 10 min");
-    else if ((fragmented && now - lastSilentKick > 120000UL) || (silent > 180000UL && now - lastSilentKick > 300000UL)) {
+    else if ((deaf && now - lastSilentKick > 60000UL) || (silent > 180000UL && now - lastSilentKick > 300000UL) ||
+             (stuck && now - lastSilentKick > (stuckKicks < 3 ? 60000UL : 600000UL))) {
       lastSilentKick = now;
-      Serial.println("[health] no LAN query and no upstream reply for 3 min -> re-kicking WiFi");
+      if (stuck) {
+        stuckSince = 0;
+        if (stuckKicks < 255) stuckKicks++;
+        Serial.printf("[health] memory still exhausted after the flood (heap %u B, block %u B) -> re-kicking WiFi\n",
+                      (unsigned)heapNow0, (unsigned)blkNow0);
+      } else {
+        Serial.println(deaf ? "[health] no free block for a receive buffer and 10 s silent -> re-kicking WiFi"
+                            : "[health] no LAN query and no upstream reply for 3 min -> re-kicking WiFi");
+      }
       WiFi.reconnect(); applyTxPower();
     }
   }
@@ -3103,8 +3165,8 @@ void loop() {
 #if !defined(ESP8266)
   {
     const bool f = floodNow();             // a reply that can't get out in time is reset
-    web.budgetMs = f ? 300 : 4000;
-    web.stallMs = f ? 300 : 1500;
+    web.budgetMs = f ? 300 : 20000;
+    web.stallMs = f ? 300 : 8000;
   }
 #endif
   web.handleClient();                    // heavy replies back off under memory pressure: busyReply()
