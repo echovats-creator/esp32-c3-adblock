@@ -31,6 +31,8 @@
   #include "lwip/udp.h"         // raw UDP PCBs for the DNS port (see "UDP transport")
   #include "lwip/tcpip.h"       // LOCK_TCPIP_CORE()
   #include "lwip/pbuf.h"
+  #include "lwip/sockets.h"          // send() for the time-limited dashboard replies
+  #include "lwip/priv/tcp_priv.h"    // tcp_active_pcbs: reset a stuck dashboard connection
   #include "esp_ota_ops.h"      // esp_ota_get_next_update_partition()
   #include "esp_task_wdt.h"     // loop watchdog (see startWdt)
   #include "esp_system.h"       // esp_reset_reason()
@@ -152,7 +154,103 @@ static const uint32_t MAX_UPDATE_INTERVAL_H = 720;   // 30 days; keeps h * 36000
 static const long     MAX_PAUSE_S           = 86400; // 1 day
 
 // ---- globals ----
+uint32_t webMaxMs = 0, webCuts = 0, webRsts = 0;   // longest handleClient(), replies cut off, RSTs ([diag])
+uint32_t loopMaxMs = 0;                            // longest gap between loop() passes ([diag])
+uint32_t dnsGapMs = 0;                             // longest gap between handleDns() calls ([diag])
+#if defined(ESP8266)
 WebServer web(80);
+#else
+// The dashboard server with a time limit on replies. The stock client write() waits up to 1 s per
+// try and tries 10 times, starting over after every partial send: a client whose ACKs don't come
+// back (its own link saturated by a query flood, or a weak signal) held the main loop - and with it
+// every DNS reply in the house - for 204 s in the 2026-12-06 stress test. Here DNS is answered while
+// a reply waits, and a reply gets budgetMs from its first byte and stallMs without progress; past
+// either the connection is reset (RST, its buffers freed at once).
+static bool serviceDns();              // defined below
+class SafeWebServer : public WebServer {
+ public:
+  using WebServer::WebServer;
+  uint32_t budgetMs = 4000, stallMs = 1500;   // set by loop(): 300 ms while a query flood is on
+  void handleClient() override {
+    const uint32_t t = millis();
+    firstWrite = 0;
+    WebServer::handleClient();
+    const uint32_t d = millis() - t;
+    if (d > webMaxMs) webMaxMs = d;
+  }
+  // WebServer::sendContent() writes each chunk's closing CRLF with the unlimited client write;
+  // this one sends all of it through the time limit (the handlers call web.sendContent directly).
+  void sendContent(const char* c, size_t len) {
+    if (_chunked) {
+      char sz[12];
+      snprintf(sz, sizeof(sz), "%x\r\n", (unsigned)len);
+      boundedWrite((const uint8_t*)sz, strlen(sz));
+    }
+    boundedWrite((const uint8_t*)c, len);
+    if (_chunked) {
+      boundedWrite((const uint8_t*)"\r\n", 2);
+      if (!len) _chunked = false;
+    }
+  }
+  void sendContent(const char* c) { sendContent(c, strlen(c)); }
+  void sendContent(const String& c) { sendContent(c.c_str(), c.length()); }
+
+ protected:
+  size_t _currentClientWrite(const char* b, size_t l) override { return boundedWrite((const uint8_t*)b, l); }
+  size_t _currentClientWrite_P(PGM_P b, size_t l) override { return boundedWrite((const uint8_t*)b, l); }
+
+ private:
+  uint32_t firstWrite = 0, lastProgress = 0;
+  size_t boundedWrite(const uint8_t* b, size_t l) {
+    if (!firstWrite) firstWrite = lastProgress = millis() | 1;
+    size_t sent = 0;
+    while (sent < l) {
+      const int fd = _currentClient.fd();
+      if (fd < 0) break;                 // closed, or cut off earlier in this reply
+      const int r = lwip_send(fd, b + sent, l - sent, MSG_DONTWAIT);   // not WebServer::send
+      if (r > 0) { sent += r; lastProgress = millis(); continue; }
+      if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { _currentClient.stop(); break; }
+      const uint32_t now = millis();
+      if (now - firstWrite >= budgetMs || now - lastProgress >= stallMs) { webCuts++; resetClient(); break; }
+      if (!serviceDns()) delay(1);       // TX buffer full / no memory: answer DNS meanwhile
+    }
+    return sent;
+  }
+  // The server socket is dual-stack (AF_INET6): IPv4 peers show up as ::ffff:a.b.c.d.
+  static bool peerOf(const struct sockaddr_storage& a, uint16_t& port, uint32_t& v4) {
+    if (a.ss_family == AF_INET) {
+      const struct sockaddr_in* x = (const struct sockaddr_in*)&a;
+      port = ntohs(x->sin_port); v4 = x->sin_addr.s_addr; return true;
+    }
+    if (a.ss_family == AF_INET6) {
+      const struct sockaddr_in6* x = (const struct sockaddr_in6*)&a;
+      port = ntohs(x->sin6_port); memcpy(&v4, x->sin6_addr.s6_addr + 12, 4); return true;
+    }
+    return false;
+  }
+  // RST instead of close(): a graceful close keeps the unsent reply queued and retransmitted for
+  // minutes; tcp_abort() frees it now. (SO_LINGER {1,0} would do this, but CONFIG_LWIP_SO_LINGER is
+  // off in this framework build.) The socket then sees a reset and close() just frees it.
+  void resetClient() {
+    const int fd = _currentClient.fd();
+    struct sockaddr_storage ps, ls;
+    socklen_t pl = sizeof(ps), ll = sizeof(ls);
+    uint16_t rport, lport; uint32_t rip, lip;
+    if (fd >= 0 && getpeername(fd, (struct sockaddr*)&ps, &pl) == 0 && getsockname(fd, (struct sockaddr*)&ls, &ll) == 0 &&
+        peerOf(ps, rport, rip) && peerOf(ls, lport, lip)) {
+      LOCK_TCPIP_CORE();
+      for (struct tcp_pcb* pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+        if (pcb->local_port != lport || pcb->remote_port != rport) continue;
+        const uint32_t a = IP_IS_V4_VAL(pcb->remote_ip) ? ip_2_ip4(&pcb->remote_ip)->addr : ip_2_ip6(&pcb->remote_ip)->addr[3];
+        if (a == rip) { tcp_abort(pcb); webRsts++; break; }
+      }
+      UNLOCK_TCPIP_CORE();
+    }
+    _currentClient.stop();
+  }
+};
+SafeWebServer web(80);
+#endif
 File blocklist;
 uint32_t numHashes = 0, totalBlocked = 0, totalAllowed = 0;
 uint8_t buf[1536];   // fits any non-fragmented UDP reply (EDNS answers can exceed 512)
@@ -318,6 +416,10 @@ static bool hasOtaSlot() {
 #endif
 static const int QPKT_BYTES = 320;   // plain DNS queries are ~30-120 B; larger ones are dropped
 uint32_t rxOverflow = 0, rxOversize = 0, txFail = 0;
+uint32_t txOk = 0;                   // replies handed to the WiFi driver ([diag] serial line)
+static uint32_t lastOverflowMs = 0;  // last second the query ring overflowed (= a flood is on)
+static bool floodNow() { return lastOverflowMs && millis() - lastOverflowMs < 3000UL; }
+static uint32_t diagClient = 0;      // last client served ([diag]: is its ARP entry there?)
 
 #if defined(ESP8266)
 // ESP8266: lwIP callbacks never preempt loop() and its WiFiUDP queues without a 6-packet cap.
@@ -426,7 +528,7 @@ static bool udpSend(bool toClient, uint32_t ip, uint16_t port, const uint8_t* d,
       pbuf_free(p);
     }
     UNLOCK_TCPIP_CORE();
-    if (e == ERR_OK) return true;
+    if (e == ERR_OK) { if (toClient) txOk++; return true; }
     if (!attempt) delay(2);             // WiFi TX queue full: let it drain once, then retry
   }
   txFail++;
@@ -1363,11 +1465,17 @@ static bool handleUpstream() {
 // Drain the whole queued burst per call (capped, so web still gets a turn).
 // Returns true if any query was handled this call.
 static bool handleDns() {
+  {
+    static uint32_t last = 0;
+    const uint32_t n = millis();
+    if (last && n - last > dnsGapMs) dnsGapMs = n - last;
+    last = n;
+  }
   bool did = false;
   for (int budget = 0; budget < QRING_SLOTS; budget++) {
     uint32_t cip; uint16_t cport;
     const int qlen = dnsRecv(cip, cport); if (qlen == 0) break;
-    did = true; lastQueryRxMs = millis();
+    did = true; lastQueryRxMs = millis(); diagClient = cip;
     if (qlen < 13 || (buf[2] & 0x80)) continue;          // ignore short packets and QR=1 responses (anti-loop)
     char domain[256]; uint16_t qtype = 0; int qend = 0;  // qend stays 0 if the question can't be parsed
     size_t dl = parseQuery(buf, qlen, domain, &qtype, &qend);
@@ -1486,8 +1594,10 @@ static String htmlEscape(const String& s) {
 // 12 KB page / big JSON: a stalled large reply holds TCP buffers the radio needs to receive the ACK
 // (deadlock, seen 2026-12-04). Requests must still be served, not skipped: unaccepted connections
 // pin their own memory, and skipping them kept the heap low forever after a flood.
+// During a query flood too: the dashboard's TCP buffers come out of what the radio needs to
+// receive, and its client is often the flooded one (its ACKs don't come back).
 static bool busyReply() {
-  if (ESP.getFreeHeap() >= 24576) return false;
+  if (!floodNow() && ESP.getFreeHeap() >= 24576) return false;
   web.sendHeader("Retry-After", "5");
   web.send(503, "text/plain", "busy");
   return true;
@@ -2399,6 +2509,13 @@ static bool startListJob(const String& url, uint8_t kind) {
     Serial.printf("[remote] check skipped, heap %u / block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     return false;
   }
+  // A query flood: the heap can pass the test above and still fail the handshake a moment later
+  // ("BIGNUM - Memory allocation failed", 2026-12-06 stress test), and the TLS buffers then come
+  // out of what the WiFi driver needs to receive. Scheduled checks wait for the next slot.
+  if (kind != JOB_MANUAL && lastOverflowMs && millis() - lastOverflowMs < 10000UL) {
+    Serial.println("[remote] check skipped: query flood");
+    return false;
+  }
   verUrl = url; verUrl.trim();
   if (!verUrl.length()) { updateStatus = "尚未設定網址"; return false; }
   jobKind = kind;
@@ -2889,6 +3006,39 @@ static void watchHealth() {
   }
   wasUp = upNow;
 
+  // Under load, one [diag] line on the serial port every 5 s (USB, so it still gets out when the
+  // WiFi is saturated): queries handled, replies sent, send failures, ring overflows, upstream
+  // timeouts, heap, WiFi, and the ARP table (valid entries / the last client's entry present).
+  static uint32_t lastOvf = 0, dTick = 0, dQ = 0, dOk = 0, dFail = 0, dOvf = 0, dUpTo = 0, dCut = 0, dRst = 0;
+  static uint8_t diagTail = 0;
+  if (rxOverflow != lastOvf) { lastOvf = rxOverflow; lastOverflowMs = now ? now : 1; }
+  if (++dTick >= 5) {
+    dTick = 0;
+    const uint32_t q = totalBlocked + totalAllowed;
+    const uint32_t dq = q - dQ, dov = rxOverflow - dOvf;
+    if (dq > 250 || dov) diagTail = 3;
+    if (diagTail) {
+      diagTail--;
+      int arpN = 0; bool arpC = false;
+#if !defined(ESP8266)
+      LOCK_TCPIP_CORE();
+      for (size_t i = 0; i < ARP_TABLE_SIZE; i++) {
+        ip4_addr_t* aip; struct netif* anif; struct eth_addr* aeth;
+        if (etharp_get_entry(i, &aip, &anif, &aeth)) { arpN++; if (aip && aip->addr == diagClient) arpC = true; }
+      }
+      UNLOCK_TCPIP_CORE();
+#endif
+      Serial.printf("[diag] q %lu sent %lu txfail %lu ovf %lu upto %lu heap %u blk %u wifi %d rssi %d arp %d client %s"
+                    " loop %lu dns %lu web %lu cut %lu rst %lu\n",
+                    (unsigned long)dq, (unsigned long)(txOk - dOk), (unsigned long)(txFail - dFail), (unsigned long)dov,
+                    (unsigned long)(upTimeouts - dUpTo), (unsigned)ESP.getFreeHeap(), (unsigned)maxAllocHeap(),
+                    (int)upNow, (int)WiFi.RSSI(), arpN, arpC ? "yes" : "NO", (unsigned long)loopMaxMs, (unsigned long)dnsGapMs,
+                    (unsigned long)webMaxMs, (unsigned long)(webCuts - dCut), (unsigned long)(webRsts - dRst));
+    }
+    dQ = q; dOk = txOk; dFail = txFail; dOvf = rxOverflow; dUpTo = upTimeouts; dCut = webCuts; dRst = webRsts;
+    loopMaxMs = 0; dnsGapMs = 0; webMaxMs = 0;   // per 5 s window
+  }
+
   // Every 10 minutes, while nothing is in flight, move upstream queries to a new random source
   // port, so an off-path attacker can't learn one port and spoof replies to it for days.
   static uint32_t lastRebind = 0;
@@ -2941,9 +3091,22 @@ static void watchHealth() {
 
 void loop() {
   feedWdt();
+  {
+    static uint32_t loopLast = 0;
+    const uint32_t n = millis();
+    if (loopLast && n - loopLast > loopMaxMs) loopMaxMs = n - loopLast;
+    loopLast = n;
+  }
   if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; cloudPaused = false; cacheFlush(); }   // replies cached while paused skipped the CNAME check
   if (cloudPauseCheck && clockValid()) { cloudPauseCheck = false; cloudPauseApply(); }   // [pause] of the cloud settings
   if (otaEnabled) ArduinoOTA.handle();
+#if !defined(ESP8266)
+  {
+    const bool f = floodNow();             // a reply that can't get out in time is reset
+    web.budgetMs = f ? 300 : 4000;
+    web.stallMs = f ? 300 : 1500;
+  }
+#endif
   web.handleClient();                    // heavy replies back off under memory pressure: busyReply()
   bool busy = handleUpstream();
   busy |= handleDns();
