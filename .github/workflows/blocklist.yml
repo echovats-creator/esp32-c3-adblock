@@ -1,26 +1,36 @@
 name: blocklist
 
-# Builds the blocklist every hour, checks it against the most popular sites (tools/fp_guard.py) and
+# Builds the blocklist every 30 minutes, checks it against the most popular sites (tools/fp_guard.py) and
 # publishes it at a stable URL. The device downloads it by itself (dashboard -> remote auto-update):
 #   https://github.com/<owner>/<repo>/releases/download/blocklist/blocklist.bin
-# Nothing is published when a source is unreachable, the file looks wrong, or the new list
-# suddenly blocks many popular sites: the device then keeps the list it has.
+# A source that is unreachable or suddenly much smaller is read from its last good copy (kept in
+# the Actions cache; after a day of that a GitHub issue tells the owner). Nothing is published when
+# the file looks wrong or the new list suddenly blocks many popular sites: the device then keeps
+# the list it has. Built to run for years untouched: python3 and gh come with the runner (no
+# setup action to go out of date), and every cache step may fail without stopping the build.
 # A build identical to the published list publishes nothing. blocklist.ver (FNV-1a of
 # blocklist.bin, the hash the firmware computes) lets the device skip unchanged downloads.
 # Cloud settings: cloud_settings.txt is checked (tools/build_settings.py) and published as
 # settings.txt; manifest.txt holds the hashes of the list and the settings the release holds, and
 # firmware from 2026-12-06 on reads it instead of blocklist.ver (older firmware keeps reading .ver).
-# A push that changes cloud_settings.txt runs this at once, so the devices have it within ~20 min.
+# A push that changes cloud_settings.txt (or the build itself) runs this at once, so the devices
+# have it within ~20 minutes.
 on:
   push:
     branches: [main]
-    paths: ["cloud_settings.txt", "tools/build_settings.py"]
+    paths:
+      - "cloud_settings.txt"
+      - "tools/build_settings.py"
+      - "tools/build_blocklist.py"
+      - "tools/fp_guard.py"
+      - "tools/*.txt"
+      - ".github/workflows/blocklist.yml"
   schedule:
     # Twice an hour, off the top of the hour. "0 * * * *" (on the hour) never fired once in
     # 4.5 hours on 2026-12-05 (03:00-06:00 UTC all dropped): GitHub drops scheduled runs when it
     # is busy, worst at the start of each hour. An off-hour test ran ~5 min late but ran. Two
     # slots per hour so one dropped run is covered by the next; a run with an unchanged list
-    # publishes nothing. The device checks the published .ver every 15 minutes.
+    # publishes nothing. The device checks the published manifest.txt (.ver) every 15 minutes.
     # Since mid-November 2026 GitHub's scheduler barely creates schedule events for many repos
     # (community reports, no fix yet): here only 1 of ~17 slots fired on 2026-12-05. Kept as is so
     # it works again by itself once GitHub fixes it; a manual run (workflow_dispatch) always works,
@@ -34,6 +44,7 @@ concurrency:
 
 permissions:
   contents: write
+  issues: write          # the "list needs a look" issue (see the last steps)
 
 jobs:
   build:
@@ -42,9 +53,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       # First, so that a list build that fails (a source down) never holds back a settings change.
       # Invalid settings are not published (the devices keep the last good ones); the last step then
       # fails the run, which makes GitHub mail the owner.
@@ -76,6 +84,7 @@ jobs:
       # when a download fails, the last good copy (cache) is used, so one failure never blocks a release.
       - name: Restore the last good popular-site lists
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           path: |
             tranco.zip
@@ -102,19 +111,59 @@ jobs:
           fi
           ls -l tranco.zip crux-tw.csv.gz 2>/dev/null || true
           echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # One copy a day is plenty (saving each run filled the cache with ~500 MB a day). Saving
+      # under a key that already exists only logs a warning.
       - name: Save the popular-site lists as the last good copy
         if: steps.popular.outputs.fresh == 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           path: |
             tranco.zip
             crux-tw.csv.gz
-          key: popular-${{ github.run_id }}
-      - name: Build (fails if any source is unreachable; trimmed to the device's size budget)
+          key: popular-${{ steps.popular.outputs.day }}
+      - name: Restore the last good copies of the list sources
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: srccache
+          key: sources-${{ github.run_id }}
+          restore-keys: sources-
+      - name: Build (a failed source uses its last good copy; trimmed to the device's size budget)
         run: |
           set -o pipefail
           pop=""; [ -s tranco.zip ] && pop="--popular tranco.zip"
-          python3 tools/build_blocklist.py blocklist.bin $pop 2>&1 | tee build.log
+          python3 tools/build_blocklist.py blocklist.bin $pop --cache srccache --alerts alerts.txt 2>&1 | tee build.log
+      - name: Save the copies of the list sources (once a day)
+        if: ${{ !cancelled() && hashFiles('srccache/state.json') != '' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: srccache
+          key: sources-${{ steps.popular.outputs.day }}
+      - name: Tell the owner when the list needs a look (GitHub issue)
+        # alerts.txt (written by the build): a source failing for over a day, or the list outgrowing
+        # the first trimming tier. Opens one issue (GitHub mails the owner), keeps its text current,
+        # and closes it with a comment once nothing is left. No alerts.txt (the build stopped
+        # before it) = no change.
+        if: ${{ !cancelled() && hashFiles('alerts.txt') != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="清單需要人看一下（清單照常更新中）"
+          n=$(gh issue list --state open --author app/github-actions --json number,title \
+                --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -s alerts.txt ]; then
+            body="$(cat alerts.txt)
+
+          清單還是照常產生和發布（用最後一份副本，或多裁一些網域），裝置不受影響，但請在幾週內處理。
+          怎麼處理見專案裡「架構與測試紀錄.md」第 0.8 節。處理好之後，下一次執行會自動關閉這個 issue。"
+            if [ -z "$n" ]; then gh issue create --title "$title" --body "$body"; else gh issue edit "$n" --body "$body"; fi
+          elif [ -n "$n" ]; then
+            gh issue close "$n" --comment "已恢復正常（$(date -u '+%F %H:%M') UTC）。"
+          fi
       - name: Sanity checks
         run: |
           size=$(stat -c%s blocklist.bin)

@@ -188,6 +188,64 @@ class BuildBlocklistTests(unittest.TestCase):
         for d in skip:
             self.assertFalse(bb.AD_TOKENS.search(d) and not d.endswith(bb.AD_TOKEN_EXCLUDE), d)
 
+    def test_size_budget_deeper_tiers_always_fit(self):
+        import build_blocklist as bb
+        trimmable = {'sb1.example', 'sb2.example'}
+        keep = {'one1.example', 'one2.example', 'one3.example', 'both.example', 'doh.example',
+                'ads.popular.example', 'parent.example', 'x.parent.example'}
+        counts = {d: 1 for d in trimmable | keep}
+        counts['both.example'] = 2
+        protected = {'doh.example'}
+        popular = {'popular.example'}
+        domains = (trimmable | keep) - {'x.parent.example'}       # pruned under parent.example
+        # tier 1 takes both StevenBlack-only names, tier 2 single-source ones; not the protected
+        # name, the two-source name, the popular one, or the parent of another source's name
+        budget = len(domains) - 4
+        dropped = bb.trim_to_budget(domains, trimmable, keep, popular, budget, counts, protected)
+        self.assertEqual(len(domains), budget)
+        self.assertEqual(bb.TRIM_TIERS, [2, 2])
+        self.assertTrue(set(dropped) <= {'sb1.example', 'sb2.example', 'one1.example', 'one2.example', 'one3.example'})
+        # far too big: tier 3 cuts anything but the protected names, popular-related ones last
+        domains = (trimmable | keep) - {'x.parent.example'}
+        bb.trim_to_budget(domains, trimmable, keep, popular, 2, counts, protected)
+        self.assertEqual(domains, {'doh.example', 'ads.popular.example'})
+        self.assertEqual(len(bb.TRIM_TIERS), 3)
+
+    def test_failed_or_shrunk_source_uses_its_last_good_copy(self):
+        import build_blocklist as bb
+        url = 'https://lists.example/hosts.txt'
+        good = ''.join(f'0.0.0.0 ad{i}.example.com\n' for i in range(10))
+        served = {'text': good}
+
+        def fake_read(src):
+            if served['text'] is None:
+                raise OSError('gone')
+            return served['text']
+        saved = (bb.read_source, bb.CACHE_DIR, dict(bb._state), list(bb.ALERTS))
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                bb.read_source, bb.CACHE_DIR = fake_read, d
+                bb._state.clear(); bb.ALERTS.clear()
+                want = bb.load(url)[0]
+                self.assertEqual(len(want), 10)
+                self.assertEqual(bb._state[url]['count'], 10)
+                served['text'] = None                            # the source died
+                self.assertEqual(bb.load(url)[0], want)
+                self.assertEqual(bb.ALERTS, [])                  # just now: no alert yet
+                served['text'] = '0.0.0.0 ad0.example.com\n'      # shrank to 1 of 10 names
+                self.assertEqual(bb.load(url)[0], want)
+                bb._state[url]['ok'] = '2020-01-01T00:00Z'        # failing for days -> alert
+                served['text'] = None
+                self.assertEqual(bb.load(url)[0], want)
+                self.assertEqual(len(bb.ALERTS), 1)
+                self.assertIn(url, bb.ALERTS[0])
+                with self.assertRaises(SystemExit):              # no copy at all: fail as before
+                    bb.load('https://lists.example/never-seen.txt')
+        finally:
+            bb.read_source, bb.CACHE_DIR = saved[0], saved[1]
+            bb._state.clear(); bb._state.update(saved[2])
+            bb.ALERTS[:] = saved[3]
+
 
 if __name__ == '__main__':
     unittest.main()
